@@ -1,300 +1,147 @@
-import { WithdrawalService } from "../../src/modules/withdrawals/withdrawal.service";
-import { transactionQueue } from "../../src/workers/transaction.worker";
-import { prismaMock } from "../setup";
-import { env } from "../../src/config/env";
+import { prismaMock } from '../setup';
+import { makeBlockchainMock, settlement, ADDR, withdrawalProposal } from '../helpers/chain';
 
-describe("WithdrawalService.createWithdrawalRequest", () => {
-  const baseInput = {
-    clientId: "client-1",
-    idempotencyKey: "idem-key-12345",
-    amount: "25",
-    bankDetails: { accountNumber: "123" },
-    fromAddress: "0xfrom",
-    referenceId: "VG-REF-1",
+jest.mock('../../src/blockchain/BlockchainService', () => ({
+  blockchainService: require('../helpers/chain').makeBlockchainMock(),
+}));
+jest.mock('../../src/blockchain/KYCComplianceService', () => ({ kycComplianceService: {} }));
+jest.mock('../../src/modules/webhooks/webhook.service', () => ({ WebhookService: { dispatch: jest.fn() } }));
+
+import { WithdrawalService } from '../../src/modules/withdrawals/withdrawal.service';
+import { transactionQueue } from '../../src/workers/transaction.worker';
+import { blockchainService } from '../../src/blockchain/BlockchainService';
+
+const chain = blockchainService as unknown as ReturnType<typeof makeBlockchainMock>;
+const sha = 'ef'.repeat(32);
+
+describe('WithdrawalService.createWithdrawalRequest', () => {
+  const input = {
+    clientId: 'c1', idempotencyKey: 'idem-1', amount: '100', bankDetails: { iban: 'X' },
+    fromAddress: ADDR.partnerA, referenceId: 'REF-1',
   };
 
-  it("throws ForbiddenError when the client does not own an active fromAddress", async () => {
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue(null);
-
-    await expect(
-      WithdrawalService.createWithdrawalRequest(baseInput),
-    ).rejects.toMatchObject({
-      statusCode: 403,
-      code: "ACCESS_DENIED",
-    });
-  });
-
-  it("throws ForbiddenError when partner wallet does not have active KYC verification in live mode", async () => {
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue({
-      id: "acc-1",
-    } as any);
-
-    const prevMode = env.BLOCKCHAIN_MODE;
-    env.BLOCKCHAIN_MODE = "live";
-    const kycServiceModule = require("../../src/blockchain/KYCComplianceService");
-    const origGetIdentity = kycServiceModule.kycComplianceService.getIdentity;
-    kycServiceModule.kycComplianceService.getIdentity = jest.fn().mockResolvedValue({ isVerified: false });
-
-    try {
-      await expect(
-        WithdrawalService.createWithdrawalRequest(baseInput),
-      ).rejects.toMatchObject({
-        statusCode: 403,
-        code: "KYC_VERIFICATION_REQUIRED",
-      });
-    } finally {
-      env.BLOCKCHAIN_MODE = prevMode;
-      kycServiceModule.kycComplianceService.getIdentity = origGetIdentity;
-    }
-  });
-
-  it("returns the existing withdrawal when the idempotency key was already used", async () => {
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue({
-      id: "acc-1",
-    } as any);
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-existing",
-      status: "REQUESTED",
-    } as any);
-
-    const result = await WithdrawalService.createWithdrawalRequest(baseInput);
-
-    expect(result).toEqual({
-      withdrawalId: "wd-existing",
-      status: "REQUESTED",
-      message: "Returning existing withdrawal request",
-    });
-    expect(prismaMock.withdrawal.create).not.toHaveBeenCalled();
-  });
-
-  it("creates a REQUESTED withdrawal plus a linked PENDING BURN transaction", async () => {
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue({
-      id: "acc-1",
-    } as any);
+  beforeEach(() => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue({ status: 'ACTIVE' } as any);
+    prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'a1' } as any);
     prismaMock.withdrawal.findUnique.mockResolvedValue(null);
-    prismaMock.withdrawal.create.mockResolvedValue({
-      id: "wd-1",
-      status: "REQUESTED",
-    } as any);
-    prismaMock.transaction.create.mockResolvedValue({ id: "burn-tx-1" } as any);
+    prismaMock.withdrawal.findFirst.mockResolvedValue(null);
+    chain.getSettlement.mockResolvedValue(settlement());
+    prismaMock.withdrawal.create.mockResolvedValue({ id: 'wd-1', status: 'LOCK_PENDING' } as any);
+    prismaMock.proposal.create.mockResolvedValue({ id: 'p1', state: 'QUEUED' } as any);
+    prismaMock.transaction.create.mockResolvedValue({ id: 'lock-1' } as any);
+  });
 
-    const result = await WithdrawalService.createWithdrawalRequest(baseInput);
+  it('requires a referenceId', async () => {
+    await expect(WithdrawalService.createWithdrawalRequest({ ...input, referenceId: '' })).rejects.toMatchObject({ statusCode: 400 });
+  });
 
-    expect(prismaMock.withdrawal.create).toHaveBeenCalledWith({
-      data: {
-        clientId: "client-1",
-        idempotencyKey: "idem-key-12345",
-        amount: "25",
-        bankDetails: { accountNumber: "123" },
-        status: "REQUESTED",
-      },
-    });
-    expect(prismaMock.transaction.create).toHaveBeenCalledWith({
-      data: {
-        clientId: "client-1",
-        type: "BURN",
-        referenceId: "VG-REF-1",
-        withdrawalId: "wd-1",
-        amount: "25",
-        fromAddress: "0xfrom",
-        status: "PENDING",
-      },
-    });
-    expect(result).toEqual({
-      withdrawalId: "wd-1",
-      status: "REQUESTED",
-      message: "Withdrawal requested. Awaiting bank verification and approval.",
-    });
-    // The burn is not queued at request time -- only on admin approval.
+  it('checks the partner on-chain (approved + KYC) before anything is queued', async () => {
+    chain.assertPartnerEligible.mockRejectedValueOnce(Object.assign(new Error('KYC'), { statusCode: 403 }));
+    await expect(WithdrawalService.createWithdrawalRequest(input)).rejects.toMatchObject({ statusCode: 403 });
     expect(transactionQueue.add).not.toHaveBeenCalled();
   });
+
+  it('rejects a settlement that is not MINTED/TRANSFERRED on-chain', async () => {
+    chain.getSettlement.mockResolvedValue(settlement({ status: 'ON_HOLD' }));
+    await expect(WithdrawalService.createWithdrawalRequest(input)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('rejects a settlement owned by someone else', async () => {
+    chain.getSettlement.mockResolvedValue(settlement({ partner: ADDR.partnerB }));
+    await expect(WithdrawalService.createWithdrawalRequest(input)).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('rejects a partial amount (the contract locks the whole settlement)', async () => {
+    await expect(WithdrawalService.createWithdrawalRequest({ ...input, amount: '10' })).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('409s when a withdrawal of the settlement is already in progress', async () => {
+    prismaMock.withdrawal.findFirst.mockResolvedValue({ id: 'wd-old' } as any);
+    await expect(WithdrawalService.createWithdrawalRequest(input)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('creates LOCK_PENDING withdrawal + QUEUED proposal + AWAITING_APPROVAL burn, and enqueues the lock', async () => {
+    const res = await WithdrawalService.createWithdrawalRequest({ ...input, windowMinutes: 10 });
+
+    expect(prismaMock.withdrawal.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ referenceId: 'REF-1', fromAddress: ADDR.partnerA, status: 'LOCK_PENDING' }),
+    });
+    expect(prismaMock.transaction.create).toHaveBeenCalledWith({ data: expect.objectContaining({ type: 'BURN', status: 'AWAITING_APPROVAL' }) });
+    expect(transactionQueue.add).toHaveBeenCalledWith('process-lock', { transactionId: 'lock-1', proposalId: 'p1', referenceId: 'REF-1', windowSeconds: 600 });
+    expect(chain.requestWithdrawal).not.toHaveBeenCalled(); // done by the worker, not the request
+    expect(res.status).toBe('LOCK_PENDING');
+  });
+
+  it('returns the existing withdrawal for a repeated idempotency key', async () => {
+    prismaMock.withdrawal.findUnique.mockResolvedValue({ id: 'wd-9', status: 'LOCKED' } as any);
+    const res = await WithdrawalService.createWithdrawalRequest(input);
+    expect(res.withdrawalId).toBe('wd-9');
+    expect(prismaMock.withdrawal.create).not.toHaveBeenCalled();
+  });
 });
 
-describe("WithdrawalService.approveWithdrawal", () => {
-  it("throws NotFoundError when the withdrawal does not exist", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue(null);
+describe('WithdrawalService.submitPayoutProof', () => {
+  const wd = { id: 'wd-1', clientId: 'c1', status: 'LOCKED', referenceId: 'REF-1' };
 
-    await expect(
-      WithdrawalService.approveWithdrawal("missing"),
-    ).rejects.toMatchObject({ statusCode: 404 });
+  beforeEach(() => {
+    prismaMock.withdrawal.findUnique.mockResolvedValue(wd as any);
+    prismaMock.proposal.findFirst.mockResolvedValue({ id: 'p1', state: 'PENDING' } as any);
+    prismaMock.proofDocument.findMany.mockResolvedValue([{ sha256: sha }] as any);
+    prismaMock.transaction.findMany.mockResolvedValue([]);
   });
 
-  it("throws ConflictError when the withdrawal is not in REQUESTED status", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      status: "APPROVED",
-      Transactions: [],
-    } as any);
-
-    await expect(
-      WithdrawalService.approveWithdrawal("wd-1"),
-    ).rejects.toMatchObject({
-      statusCode: 409,
-      code: "CONFLICT",
-    });
+  it('requires a payout reference', async () => {
+    await expect(WithdrawalService.submitPayoutProof('wd-1', 'c1', {})).rejects.toMatchObject({ statusCode: 400 });
   });
 
-  it("throws a generic error when no PENDING BURN transaction is linked", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      status: "REQUESTED",
-      Transactions: [{ id: "tx-1", type: "MINT", status: "PENDING" }],
-    } as any);
-
-    await expect(WithdrawalService.approveWithdrawal("wd-1")).rejects.toThrow(
-      "Burn transaction not found",
-    );
+  it('409s while the lock is still pending', async () => {
+    prismaMock.withdrawal.findUnique.mockResolvedValue({ ...wd, status: 'LOCK_PENDING' } as any);
+    await expect(WithdrawalService.submitPayoutProof('wd-1', 'c1', { payoutReference: 'UTR9' })).rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it("marks the withdrawal BURN_PENDING and enqueues the linked burn transaction", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      status: "REQUESTED",
-      Transactions: [
-        {
-          id: "burn-tx-1",
-          type: "BURN",
-          status: "PENDING",
-          amount: "25",
-          referenceId: "VG-REF-1",
-        },
-        { id: "other-tx", type: "MINT", status: "PENDING", amount: "1" },
-      ],
-    } as any);
+  it('requires payout documents - the hash is never invented', async () => {
+    prismaMock.proofDocument.findMany.mockResolvedValue([]);
+    await expect(WithdrawalService.submitPayoutProof('wd-1', 'c1', { payoutReference: 'UTR9' })).rejects.toMatchObject({ statusCode: 400 });
+    expect(chain.submitWithdrawalPayoutProof).not.toHaveBeenCalled();
+  });
 
-    const result = await WithdrawalService.approveWithdrawal("wd-1");
+  it('writes the UTR and SHA-256 payoutProofHash on-chain and moves to PAYOUT_SUBMITTED', async () => {
+    await WithdrawalService.submitPayoutProof('wd-1', 'c1', { payoutReference: 'UTR9' }).catch(() => undefined);
 
+    expect(chain.submitWithdrawalPayoutProof).toHaveBeenCalledWith('REF-1', 'UTR9', '0x' + sha);
     expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({
-      where: { id: "wd-1" },
-      data: { status: "BURN_PENDING" },
+      where: { id: 'wd-1' },
+      data: { status: 'PAYOUT_SUBMITTED', payoutReference: 'UTR9', payoutProofHash: '0x' + sha },
     });
-    expect(transactionQueue.add).toHaveBeenCalledWith("process-burn", {
-      transactionId: "burn-tx-1",
-      amount: "25",
-      referenceId: "VG-REF-1",
-    });
-    expect(result).toEqual({
-      withdrawalId: "wd-1",
-      status: "BURN_PENDING",
-      message:
-        "Payout confirmed. Settlement closure (burn) initiated on-chain.",
-    });
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ proofTxHash: '0xproof', payoutProofHash: '0x' + sha }) }),
+    );
   });
 });
 
-describe("WithdrawalService.getWithdrawalStatus", () => {
-  it("returns withdrawal + burn transaction status when owned by the client", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      clientId: "client-1",
-      status: "APPROVED",
-      Transactions: [
-        { type: "BURN", status: "CONFIRMED", blockchainTxHash: "0xhash" },
-      ],
-    } as any);
+describe('WithdrawalService.requestExtension', () => {
+  it('calls extendWithdrawalWindow on-chain and syncs the window', async () => {
+    prismaMock.withdrawal.findUnique.mockResolvedValue({ id: 'wd-1', clientId: 'c1' } as any);
+    const open = { id: 'p1', clientId: 'c1', type: 'WITHDRAWAL', state: 'PENDING', referenceId: 'REF-1', expiresAt: new Date(Date.now() + 60_000), withdrawalId: 'wd-1' };
+    prismaMock.proposal.findFirst.mockResolvedValue(open as any);
+    prismaMock.proposal.findUnique.mockResolvedValue(open as any);
+    prismaMock.proposal.update.mockResolvedValue(open as any);
+    prismaMock.transaction.findMany.mockResolvedValue([]);
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ extensionsUsed: 1 }));
 
-    const result = await WithdrawalService.getWithdrawalStatus(
-      "wd-1",
-      "client-1",
-    );
+    await WithdrawalService.requestExtension('wd-1', 'c1', 'bank slow').catch(() => undefined);
 
-    expect(result).toEqual({
-      withdrawalId: "wd-1",
-      status: "APPROVED",
-      burnTransactionStatus: "CONFIRMED",
-      blockchainTxHash: "0xhash",
-    });
+    expect(chain.extendWithdrawalWindow).toHaveBeenCalledWith('REF-1');
   });
 
-  it("throws NotFoundError when missing or owned by a different client", async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      clientId: "other-client",
-      Transactions: [],
-    } as any);
+  it('maps the contract\'s max-extension revert to a 409', async () => {
+    prismaMock.withdrawal.findUnique.mockResolvedValue({ id: 'wd-1', clientId: 'c1' } as any);
+    const open = { id: 'p1', clientId: 'c1', type: 'WITHDRAWAL', state: 'PENDING', referenceId: 'REF-1', expiresAt: new Date(Date.now() + 60_000) };
+    prismaMock.proposal.findFirst.mockResolvedValue(open as any);
+    prismaMock.proposal.findUnique.mockResolvedValue(open as any);
+    const { AppError } = require('../../src/utils/errors');
+    chain.extendWithdrawalWindow.mockRejectedValueOnce(new AppError('Blockchain extendWithdrawalWindow failed: Max extensions reached', 500, 'BLOCKCHAIN_ERROR'));
 
-    await expect(
-      WithdrawalService.getWithdrawalStatus("wd-1", "client-1"),
-    ).rejects.toMatchObject({
-      statusCode: 404,
-    });
-  });
-
-  it("reports the confirmed release separately from a KYC-blocked burn", async () => {
-    const previousDaoMode = env.DAO_VERIFICATION_ENABLED;
-    env.DAO_VERIFICATION_ENABLED = true;
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-1",
-      clientId: "client-1",
-      status: "RELEASED",
-      Transactions: [
-        { type: "RELEASE", status: "CONFIRMED", blockchainTxHash: "0xrelease" },
-        {
-          type: "BURN",
-          status: "FAILED",
-          failureReason: "KYC verification required",
-          blockchainTxHash: null,
-        },
-      ],
-    } as any);
-    prismaMock.proposal.findFirst.mockResolvedValue({
-      state: "APPROVED",
-    } as any);
-
-    try {
-      const result = await WithdrawalService.getWithdrawalStatus(
-        "wd-1",
-        "client-1",
-      );
-
-      expect(result).toMatchObject({
-        status: "RELEASED",
-        burnTransactionStatus: "FAILED",
-        releaseTransactionStatus: "CONFIRMED",
-        releaseTxHash: "0xrelease",
-        fundsReleased: true,
-        failureReason: "KYC verification required",
-      });
-    } finally {
-      env.DAO_VERIFICATION_ENABLED = previousDaoMode;
-    }
-  });
-
-  it("reconciles an older failed withdrawal against the on-chain unlocked state", async () => {
-    const previousDaoMode = env.DAO_VERIFICATION_ENABLED;
-    env.DAO_VERIFICATION_ENABLED = true;
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: "wd-legacy",
-      clientId: "client-1",
-      status: "FAILED",
-      Transactions: [
-        {
-          type: "BURN",
-          status: "FAILED",
-          referenceId: "INV-legacy",
-          failureReason: "KYC verification required",
-        },
-      ],
-    } as any);
-    prismaMock.proposal.findFirst.mockResolvedValue({
-      state: "APPROVED",
-    } as any);
-
-    try {
-      const result = await WithdrawalService.getWithdrawalStatus(
-        "wd-legacy",
-        "client-1",
-      );
-
-      expect(result).toMatchObject({
-        status: "RELEASED",
-        fundsReleased: true,
-        releaseTxHash: null,
-        failureReason: "KYC verification required",
-        message: expect.stringContaining("hold was released on-chain"),
-      });
-    } finally {
-      env.DAO_VERIFICATION_ENABLED = previousDaoMode;
-    }
+    await expect(WithdrawalService.requestExtension('wd-1', 'c1', 'slow')).rejects.toMatchObject({ statusCode: 409 });
   });
 });

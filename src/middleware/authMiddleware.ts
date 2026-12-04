@@ -4,6 +4,8 @@ import { UnauthorizedError, ForbiddenError } from '../utils/errors';
 import crypto from 'crypto';
 import { env } from '../config/env';
 import { AuditService } from '../modules/audit/audit.service';
+import { looksLikeJwt, verifySession } from './session';
+import { CLIENT_SCOPES } from '../modules/auth/auth.service';
 
 const prisma = new PrismaClient();
 
@@ -17,6 +19,17 @@ export const authenticateApiKey = async (req: Request, res: Response, next: Next
     }
 
     const apiKey = authHeader.split(' ')[1];
+
+    // A wallet-login session (client portal) instead of an API key.
+    if (looksLikeJwt(apiKey)) {
+      const session = verifySession(apiKey);
+      if (session.role !== 'CLIENT' || !session.subjectId) throw new ForbiddenError('This endpoint requires a CLIENT session', 'WRONG_ROLE');
+      const client = await prisma.client.findUnique({ where: { id: session.subjectId } });
+      if (!client || !client.isActive) throw new ForbiddenError('Client account is suspended');
+      (req as any).client = client;
+      (req as any).permissions = CLIENT_SCOPES;
+      return next();
+    }
 
     // Hash the provided API key to compare with the DB
     const keyHash = crypto

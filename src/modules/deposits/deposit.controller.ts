@@ -3,16 +3,17 @@ import { DepositService } from './deposit.service';
 import { sendSuccess } from '../../utils/apiResponse';
 
 export class DepositController {
-  static async registerDepositMock(req: Request, res: Response, next: NextFunction) {
+  static async registerDeposit(req: Request, res: Response, next: NextFunction) {
     try {
       const clientId = (req as any).client.id;
-      const { amount, currency, referenceId, proof } = req.body;
+      const { amount, currency, referenceId, bankReference, proof } = req.body;
       
-      const result = await DepositService.registerMockDeposit({
+      const result = await DepositService.registerDeposit({
         clientId,
         amount,
         currency,
         referenceId,
+        bankReference,
         proof,
       });
 

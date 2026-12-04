@@ -1,7 +1,5 @@
 import { PrismaClient } from '@prisma/client';
 import { ConflictError, ValidationError } from '../../utils/errors';
-import { env } from '../../config/env';
-import { DaoService, DepositProof } from '../dao/dao.service';
 
 const prisma = new PrismaClient();
 
@@ -10,30 +8,34 @@ interface DepositData {
   amount: string;
   currency: string;
   referenceId: string;
-  proof?: Partial<DepositProof>;
+  bankReference?: string;
+  proof?: { bankReference?: string };
 }
 
 export class DepositService {
   /**
-   * Records an incoming fiat deposit.
+   * Records an incoming fiat deposit with its real bank reference (UTR).
    *
-   * Without DAO verification the deposit is trusted immediately (mock bank webhook).
-   * With DAO verification it waits for member approval, and the client must supply
-   * the bank reference the DAO will check against the bank statement.
+   * Nothing is trusted or minted here. The client then uploads the bank proof
+   * (POST /deposits/:id/documents) and calls POST /mint, which submits the deposit
+   * to VittaGemsSettlement as a DAO proposal; tokens exist only after on-chain
+   * DAO quorum.
    */
-  static async registerMockDeposit(data: DepositData) {
+  static async registerDeposit(data: DepositData) {
     const { clientId, amount, currency, referenceId } = data;
+    const bankReference = (data.bankReference ?? data.proof?.bankReference)?.trim();
 
-    const existing = await prisma.deposit.findUnique({
-      where: { referenceId }
-    });
+    if (!referenceId?.trim()) throw new ValidationError('referenceId is required');
+    if (!bankReference) {
+      throw new ValidationError(
+        'bankReference (the bank transfer reference / UTR) is required: DAO members verify the deposit against it.',
+      );
+    }
+    if (!(Number(amount) > 0)) throw new ValidationError('amount must be a positive number');
 
+    const existing = await prisma.deposit.findUnique({ where: { referenceId } });
     if (existing) {
       throw new ConflictError(`Deposit with reference ${referenceId} already exists`);
-    }
-
-    if (env.DAO_VERIFICATION_ENABLED) {
-      return this.registerForVerification(data);
     }
 
     const deposit = await prisma.deposit.create({
@@ -42,56 +44,18 @@ export class DepositService {
         amount,
         currency: currency || 'USD',
         referenceId,
-        status: 'VERIFIED', // Directly verified for testing purposes
-      }
-    });
-
-    return {
-      depositId: deposit.id,
-      referenceId: deposit.referenceId,
-      status: deposit.status,
-      message: 'Deposit verified. Ready for minting.'
-    };
-  }
-
-  private static async registerForVerification(data: DepositData) {
-    const bankReference = data.proof?.bankReference?.trim();
-    if (!bankReference) {
-      throw new ValidationError(
-        'proof.bankReference is required: DAO members verify the deposit against this bank transfer reference (UTR).',
-      );
-    }
-
-    const deposit = await prisma.deposit.create({
-      data: {
-        clientId: data.clientId,
-        amount: data.amount,
-        currency: data.currency || 'USD',
-        referenceId: data.referenceId,
+        bankReference,
         status: 'PENDING_VERIFICATION',
       },
     });
 
-    const proposal = await DaoService.createDepositProposal({
-      clientId: data.clientId,
-      depositId: deposit.id,
-      referenceId: deposit.referenceId,
-      amount: deposit.amount,
-      currency: deposit.currency,
-      proof: {
-        bankReference,
-        payerName: data.proof?.payerName,
-        notes: data.proof?.notes,
-        documentHash: data.proof?.documentHash,
-      },
-    });
-
     return {
       depositId: deposit.id,
       referenceId: deposit.referenceId,
+      bankReference,
       status: deposit.status,
-      verification: DaoService.verificationSummary(proposal),
-      message: 'Deposit recorded. It must be verified by the DAO before it can be minted.',
+      message:
+        'Deposit recorded. Upload the bank proof with POST /deposits/{id}/documents, then call POST /mint to submit it for DAO verification.',
     };
   }
 }

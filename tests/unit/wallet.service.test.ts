@@ -1,165 +1,109 @@
 import { prismaMock } from '../setup';
+import { makeBlockchainMock, ADDR, HASH } from '../helpers/chain';
+
+jest.mock('../../src/blockchain/BlockchainService', () => ({
+  blockchainService: require('../helpers/chain').makeBlockchainMock(),
+}));
+jest.mock('../../src/blockchain/KYCComplianceService', () => ({
+  kycComplianceService: {
+    setIdentity: jest.fn().mockResolvedValue('0xkyc'),
+    revokeIdentity: jest.fn().mockResolvedValue('0xrevokekyc'),
+  },
+}));
+
 import { WalletService } from '../../src/modules/wallets/wallet.service';
-import { env } from '../../src/config/env';
+import { blockchainService } from '../../src/blockchain/BlockchainService';
+import { kycComplianceService } from '../../src/blockchain/KYCComplianceService';
 
-const ADDR = '0x0133F71677B3de040CA09c63F285DE5EDD3912Be';
-const lower = ADDR.toLowerCase();
+const chain = blockchainService as unknown as ReturnType<typeof makeBlockchainMock>;
+const kyc = kycComplianceService as unknown as { setIdentity: jest.Mock; revokeIdentity: jest.Mock };
+const future = Math.floor(Date.now() / 1000) + 86_400;
+const pending = { id: 'w1', address: ADDR.partnerA.toLowerCase(), label: 'Acme', status: 'PENDING', clientId: 'c1' };
 
-const wallet = (over: Record<string, any> = {}) => ({
-  id: 'w1',
-  address: lower,
-  label: 'Acme settlement wallet',
-  clientId: 'c1',
-  status: 'PENDING',
-  reason: null,
-  decidedBy: null,
-  decidedAt: null,
-  onChainRegisteredAt: null,
-  createdAt: new Date(),
-  ...over,
+describe('WalletService.request / assertActive', () => {
+  it('rejects a malformed address', async () => {
+    await expect(WalletService.request('c1', 'nope', 'x')).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('assertActive is always enforced: unknown and PENDING wallets are blocked', async () => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
+    await expect(WalletService.assertActive(ADDR.partnerA, 'destination')).rejects.toMatchObject({ code: 'WALLET_NOT_WHITELISTED' });
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(pending as any);
+    await expect(WalletService.assertActive(ADDR.partnerA, 'destination')).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('assertEligible adds the real on-chain partner + KYC gate', async () => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue({ ...pending, status: 'ACTIVE' } as any);
+    await WalletService.assertEligible(ADDR.partnerA, 'source');
+    expect(chain.assertPartnerEligible).toHaveBeenCalledWith(ADDR.partnerA, 'source');
+  });
 });
 
-/** The suite runs with enforcement off; these tests turn it on deliberately. */
-const withEnforcement = async (fn: () => Promise<void>) => {
-  (env as any).WALLET_WHITELIST_ENABLED = true;
-  try {
-    await fn();
-  } finally {
-    (env as any).WALLET_WHITELIST_ENABLED = false;
-  }
-};
-
-describe('WalletService.request', () => {
-  it('rejects a malformed address', async () => {
-    await expect(WalletService.request('c1', 'not-an-address', 'x')).rejects.toMatchObject({ statusCode: 400 });
+describe('WalletService.approve (registerPartner + setIdentity on-chain)', () => {
+  beforeEach(() => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(pending as any);
+    prismaMock.whitelistedWallet.update.mockResolvedValue({ ...pending, status: 'ACTIVE' } as any);
+    chain.isPartnerApproved.mockResolvedValue(false);
   });
 
-  it('requires a label', async () => {
-    await expect(WalletService.request('c1', ADDR, '   ')).rejects.toMatchObject({ statusCode: 400 });
+  it('requires a real 32-byte claimsHash - it never fabricates one', async () => {
+    await expect(WalletService.approve('w1', 'Priya', { validUntil: future })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(WalletService.approve('w1', 'Priya', { claimsHash: '0x' + '0'.repeat(64), validUntil: future })).rejects.toMatchObject({ statusCode: 400 });
+    expect(chain.registerPartner).not.toHaveBeenCalled();
   });
 
-  it('stores a new wallet lowercased and PENDING', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
-    prismaMock.whitelistedWallet.create.mockResolvedValue(wallet() as any);
-
-    await WalletService.request('c1', ADDR, 'Acme settlement wallet');
-
-    expect(prismaMock.whitelistedWallet.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ address: lower, status: 'PENDING', clientId: 'c1' }),
-    });
+  it('requires a future validUntil', async () => {
+    await expect(WalletService.approve('w1', 'Priya', { claimsHash: HASH, validUntil: 5 })).rejects.toMatchObject({ statusCode: 400 });
   });
 
-  it('is idempotent for an address already registered by the same client', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'ACTIVE' }) as any);
+  it('calls registerPartner then setIdentity with the evidence hash, then marks ACTIVE', async () => {
+    await WalletService.approve('w1', 'Priya', { claimsHash: HASH, validUntil: future });
 
-    const result = await WalletService.request('c1', ADDR, 'again');
-
-    expect(result.status).toBe('ACTIVE');
-    expect(prismaMock.whitelistedWallet.create).not.toHaveBeenCalled();
-  });
-
-  it('refuses an address already claimed by another client', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ clientId: 'other' }) as any);
-    await expect(WalletService.request('c1', ADDR, 'mine')).rejects.toMatchObject({ statusCode: 409 });
-  });
-
-  it('lets a client re-apply after a rejection', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'REJECTED', reason: 'bad KYC' }) as any);
-    prismaMock.whitelistedWallet.update.mockResolvedValue(wallet() as any);
-
-    await WalletService.request('c1', ADDR, 'with new documents');
-
+    expect(chain.registerPartner).toHaveBeenCalledWith(expect.stringMatching(new RegExp(ADDR.partnerA, 'i')), 'Acme');
+    expect(kyc.setIdentity).toHaveBeenCalledWith(expect.any(String), future, HASH);
     expect(prismaMock.whitelistedWallet.update).toHaveBeenCalledWith({
       where: { id: 'w1' },
-      data: expect.objectContaining({ status: 'PENDING', reason: null }),
+      data: expect.objectContaining({ status: 'ACTIVE', kycClaimsHash: HASH, kycTxHash: '0xkyc', registerTxHash: '0xregister' }),
     });
+  });
+
+  it('skips registerPartner when already approved on-chain', async () => {
+    chain.isPartnerApproved.mockResolvedValue(true);
+    await WalletService.approve('w1', 'Priya', { claimsHash: HASH, validUntil: future });
+    expect(chain.registerPartner).not.toHaveBeenCalled();
+    expect(kyc.setIdentity).toHaveBeenCalled();
+  });
+
+  it('stays PENDING when the on-chain KYC transaction fails', async () => {
+    kyc.setIdentity.mockRejectedValueOnce(new Error('missing CLAIM_ISSUER_ROLE'));
+    await expect(WalletService.approve('w1', 'Priya', { claimsHash: HASH, validUntil: future })).rejects.toThrow('CLAIM_ISSUER_ROLE');
+    expect(prismaMock.whitelistedWallet.update).not.toHaveBeenCalled();
   });
 });
 
-describe('WalletService.decide', () => {
-  it('approves a pending wallet', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet() as any);
-    prismaMock.whitelistedWallet.update.mockResolvedValue(wallet({ status: 'ACTIVE', decidedBy: 'Priya' }) as any);
-
-    const result = await WalletService.decide('w1', 'ACTIVE', 'Priya');
-
-    expect(result.status).toBe('ACTIVE');
-    expect(result.decidedBy).toBe('Priya');
+describe('WalletService.reject / revoke', () => {
+  it('rejects only PENDING wallets and needs a reason', async () => {
+    await expect(WalletService.reject('w1', 'P', '')).rejects.toMatchObject({ statusCode: 400 });
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue({ ...pending, status: 'ACTIVE' } as any);
+    await expect(WalletService.reject('w1', 'P', 'no')).rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it('requires a reason to reject', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet() as any);
-    await expect(WalletService.decide('w1', 'REJECTED', 'Priya')).rejects.toMatchObject({ statusCode: 400 });
+  it('revoke calls revokeIdentity and removePartner on-chain', async () => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue({ ...pending, status: 'ACTIVE' } as any);
+    prismaMock.whitelistedWallet.update.mockResolvedValue({ ...pending, status: 'REVOKED' } as any);
+    chain.isPartnerApproved.mockResolvedValue(true);
+
+    await WalletService.revoke('w1', 'Priya', 'KYC expired');
+
+    expect(kyc.revokeIdentity).toHaveBeenCalled();
+    expect(chain.removePartner).toHaveBeenCalled();
+    expect(prismaMock.whitelistedWallet.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'REVOKED', revokeTxHash: '0xremove' }) }),
+    );
   });
 
-  it('only revokes a wallet that is currently active', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'PENDING' }) as any);
-    await expect(WalletService.decide('w1', 'REVOKED', 'Priya', 'sanctions')).rejects.toMatchObject({ statusCode: 409 });
-  });
-
-  it('404s for an unknown wallet', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
-    await expect(WalletService.decide('nope', 'ACTIVE', 'Priya')).rejects.toMatchObject({ statusCode: 404 });
-  });
-});
-
-describe('WalletService.assertActive', () => {
-  it('blocks an address that was never registered', async () => {
-    await withEnforcement(async () => {
-      prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
-      await expect(WalletService.assertActive(ADDR, 'destination')).rejects.toMatchObject({
-        statusCode: 403,
-        code: 'WALLET_NOT_WHITELISTED',
-      });
-    });
-  });
-
-  it('blocks a wallet still awaiting approval, and says so', async () => {
-    await withEnforcement(async () => {
-      prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'PENDING' }) as any);
-      await expect(WalletService.assertActive(ADDR, 'destination')).rejects.toThrow(/awaiting DAO whitelist approval/);
-    });
-  });
-
-  it('blocks a revoked wallet and includes the reason', async () => {
-    await withEnforcement(async () => {
-      prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'REVOKED', reason: 'sanctions hit' }) as any);
-      await expect(WalletService.assertActive(ADDR, 'source')).rejects.toThrow(/REVOKED \(sanctions hit\)/);
-    });
-  });
-
-  it('allows an active wallet', async () => {
-    await withEnforcement(async () => {
-      prismaMock.whitelistedWallet.findUnique.mockResolvedValue(wallet({ status: 'ACTIVE' }) as any);
-      await expect(WalletService.assertActive(ADDR, 'destination')).resolves.toBeUndefined();
-    });
-  });
-
-  it('is a no-op when enforcement is switched off', async () => {
-    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
-    await expect(WalletService.assertActive(ADDR, 'destination')).resolves.toBeUndefined();
-    expect(prismaMock.whitelistedWallet.findUnique).not.toHaveBeenCalled();
-  });
-});
-
-describe('mint is blocked for a wallet that is not whitelisted', () => {
-  it('refuses before any deposit lookup happens', async () => {
-    await withEnforcement(async () => {
-      const { MintService } = require('../../src/modules/mint/mint.service');
-      prismaMock.whitelistedWallet.findUnique.mockResolvedValue(null);
-
-      await expect(
-        MintService.processMintRequest({
-          clientId: 'c1',
-          idempotencyKey: 'idem-key-12345',
-          amount: '100',
-          referenceId: 'ref-1',
-          toAddress: ADDR,
-        }),
-      ).rejects.toMatchObject({ code: 'WALLET_NOT_WHITELISTED' });
-
-      expect(prismaMock.deposit.findUnique).not.toHaveBeenCalled();
-      expect(prismaMock.transaction.create).not.toHaveBeenCalled();
-    });
+  it('revoke requires an ACTIVE wallet', async () => {
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(pending as any);
+    await expect(WalletService.revoke('w1', 'P', 'x')).rejects.toMatchObject({ statusCode: 409 });
   });
 });

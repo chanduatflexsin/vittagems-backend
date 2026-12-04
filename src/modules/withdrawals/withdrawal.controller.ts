@@ -25,18 +25,6 @@ export class WithdrawalController {
     }
   }
 
-  static async approveWithdrawal(req: Request, res: Response, next: NextFunction) {
-    try {
-      // In a real system, this would be an admin endpoint or require strong internal auth
-      const { id } = req.params;
-      
-      const result = await WithdrawalService.approveWithdrawal(id as string);
-      sendSuccess(res, result);
-    } catch (error) {
-      next(error);
-    }
-  }
-
   static async getWithdrawalStatus(req: Request, res: Response, next: NextFunction) {
     try {
       const { id } = req.params;

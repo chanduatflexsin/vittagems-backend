@@ -2,6 +2,27 @@ import request from 'supertest';
 import app from '../src/app';
 import { env } from '../src/config/env';
 
+// Real contract calls are covered in unit tests; here only the HTTP contract of the admin routes.
+jest.mock('../src/blockchain/KYCComplianceService', () => {
+  const identities = new Map<string, { validUntil: string; claimsHash: string }>();
+  return {
+    kycComplianceService: {
+      setIdentity: jest.fn(async (a: string, validUntil: number, claimsHash: string) => {
+        identities.set(a.toLowerCase(), { validUntil: String(validUntil), claimsHash });
+        return '0xkycset';
+      }),
+      revokeIdentity: jest.fn(async (a: string) => {
+        identities.delete(a.toLowerCase());
+        return '0xkycrevoke';
+      }),
+      getIdentity: jest.fn(async (a: string) => {
+        const i = identities.get(a.toLowerCase());
+        return { validUntil: i?.validUntil ?? '0', claimsHash: i?.claimsHash ?? '0x', isVerified: !!i };
+      }),
+    },
+  };
+});
+
 describe('API Endpoints', () => {
   it('GET /health should return 200', async () => {
     const res = await request(app).get('/health');
@@ -39,7 +60,7 @@ describe('API Endpoints', () => {
       .set('Authorization', `Bearer ${adminKey}`)
       .send({ validUntil, claimsHash: `0x${'1'.repeat(64)}` });
     expect(verified.status).toBe(200);
-    expect(verified.body.data.txHash).toMatch(/^0xmock_kyc_set_/);
+    expect(verified.body.data.txHash).toBe('0xkycset');
 
     const status = await request(app)
       .get(path)
@@ -51,7 +72,7 @@ describe('API Endpoints', () => {
       .delete(path)
       .set('Authorization', `Bearer ${adminKey}`);
     expect(revoked.status).toBe(200);
-    expect(revoked.body.data.txHash).toMatch(/^0xmock_kyc_revoke_/);
+    expect(revoked.body.data.txHash).toBe('0xkycrevoke');
   });
 
   it('fails closed when the KYC admin key is not configured', async () => {

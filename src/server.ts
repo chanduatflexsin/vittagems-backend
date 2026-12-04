@@ -2,24 +2,17 @@ import app from './app';
 import { env } from './config/env';
 import { logger } from './utils/logger';
 import { blockchainService } from './blockchain/BlockchainService';
-import { settlementV2 } from './blockchain/SettlementV2Service';
 import { DaoService } from './modules/dao/dao.service';
 
 const startServer = async () => {
   try {
-    // Fail fast if the chain/contract config is wrong (e.g. the Quorum network was
-    // rebuilt and the settlement contract no longer exists at the configured address)
-    // rather than accepting requests that would all fail at the worker.
-    if (env.SETTLEMENT_VERSION === 'v2') {
-      await settlementV2().preflight();
-    } else {
-      await blockchainService.preflight();
-    }
+    // Fail fast if the chain or contracts are misconfigured (RPC, CHAIN_ID, bytecode at the
+    // settlement and KYC registry addresses, kycRegistry() linkage) rather than accepting
+    // requests that would all fail at the worker.
+    await blockchainService.preflight();
 
-    // Close verification windows that run out (deposits expire unminted, withdrawals release their lock).
-    if (env.DAO_VERIFICATION_ENABLED) {
-      DaoService.startSweeper();
-    }
+    // Reconcile open DAO proposals with the chain and expire lapsed ones on-chain.
+    DaoService.startSweeper();
 
     app.listen(env.PORT, () => {
       logger.info(`🚀 Server running in ${env.NODE_ENV} mode on port ${env.PORT}`);

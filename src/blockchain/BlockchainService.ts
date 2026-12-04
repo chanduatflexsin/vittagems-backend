@@ -1,31 +1,32 @@
 import { ethers } from "ethers";
 import { env } from "../config/env";
 import { logger } from "../utils/logger";
-import { AppError } from "../utils/errors";
+import { AppError, ForbiddenError } from "../utils/errors";
 import { kycComplianceService } from "./KYCComplianceService";
 import { ResilientNonceSigner } from "./ResilientNonceSigner";
+import {
+  SETTLEMENT_ABI,
+  SETTLEMENT_STATUS,
+  PROPOSAL_STATUS,
+  SettlementStatusName,
+  ProposalStatusName,
+} from "./abi";
+import { chainError, getProvider, revertReason, txOverrides } from "./chain";
 
-export { ResilientNonceSigner };
+export { ResilientNonceSigner, SETTLEMENT_STATUS, PROPOSAL_STATUS };
+export type { SettlementStatusName, ProposalStatusName };
 
-/**
- * On-chain settlement status enum, mirrored from VittaGemsSettlement.sol.
- * Index order MUST match the Solidity enum.
- */
-export const SETTLEMENT_STATUS = [
-  "CREATED",
-  "COMPLIANCE_APPROVED",
-  "MINTED",
-  "TRANSFERRED",
-  "PAYOUT_CONFIRMED",
-  "CLOSED",
-  "ON_HOLD",
-  "FROZEN",
-] as const;
-export type SettlementStatusName = (typeof SETTLEMENT_STATUS)[number];
+export interface ParsedEvent {
+  name: string;
+  args: Record<string, any>;
+}
 
-const SEPOLIA_CHAIN_ID = 11155111;
-const SEPOLIA_MIN_PRIORITY_FEE_PER_GAS = 1_000_000_000n;
-const SEPOLIA_MIN_MAX_FEE_PER_GAS = 2_000_000_000n;
+/** A confirmed transaction: hash, block and the VittaGemsSettlement events it emitted. */
+export interface TxResult {
+  txHash: string;
+  blockNumber: number;
+  events: ParsedEvent[];
+}
 
 export interface OnChainSettlement {
   referenceId: string;
@@ -35,647 +36,410 @@ export interface OnChainSettlement {
   createdAt: bigint;
   updatedAt: bigint;
   corridor: string;
+  bankReference: string;
+  proofHash: string;
   exists: boolean;
 }
 
-export interface IBlockchainService {
-  mint(
-    referenceId: string,
-    partnerAddress: string,
-    amount: string,
-    corridor: string,
-  ): Promise<string>;
-  transfer(
-    referenceId: string,
-    toAddress: string,
-    amount: string,
-  ): Promise<string>;
-  reconcile(referenceId: string): Promise<string>;
-  burn(referenceId: string): Promise<string>;
-  closeSettlementForWithdrawal(
-    referenceId: string,
-    opts?: { releaseWithdrawalHold?: boolean },
-  ): Promise<string>;
-  hold(referenceId: string, reason: string): Promise<string>;
-  releaseHold(referenceId: string): Promise<string | null>;
-  registerPartner(partnerAddress: string, name: string): Promise<string>;
-  isPartnerApproved(partnerAddress: string): Promise<boolean>;
-  ensureRedemptionSink(): Promise<void>;
-  ensurePartnerKyc(partnerAddress: string): Promise<void>;
-  getSettlement(referenceId: string): Promise<OnChainSettlement>;
-  getOutstandingBalance(address: string): Promise<bigint>;
-  ensureOperatorRoles(): Promise<void>;
-  preflight(): Promise<void>;
-  getTransactionStatus(
-    txHash: string,
-  ): Promise<"PENDING" | "CONFIRMED" | "FAILED">;
+export interface OnChainDepositProposal {
+  referenceId: string;
+  partner: string;
+  amount: bigint;
+  corridor: string;
+  bankReference: string;
+  proofHash: string;
+  approvals: number;
+  rejections: number;
+  expiresAt: Date;
+  status: ProposalStatusName;
+  exists: boolean;
+}
+
+export interface OnChainWithdrawalProposal {
+  referenceId: string;
+  partner: string;
+  amount: bigint;
+  payoutBankReference: string;
+  payoutProofHash: string;
+  payoutProofSubmitted: boolean;
+  approvals: number;
+  rejections: number;
+  expiresAt: Date;
+  extensionsUsed: number;
+  previousStatus: SettlementStatusName;
+  status: ProposalStatusName;
+  exists: boolean;
+}
+
+export interface DaoChainConfig {
+  quorum: number;
+  depositWindowSeconds: number;
+  withdrawalWindowSeconds: number;
+  extensionSeconds: number;
+  maxExtensions: number;
 }
 
 /**
- * Bridges the settlement backend to the deployed VittaGemsSettlement contract
- * on the VittaGems Quorum network.
+ * Bridges the backend to the deployed VittaGemsSettlement contract on a standard
+ * EVM network. Every method here is a real JSON-RPC read or a real signed
+ * transaction; there is no simulated mode.
  *
- * The deployed contract is a reference-keyed settlement ledger (NOT an ERC20):
- *   - mintWithTreasuryApproval(amount, partner, referenceId, corridor)  [TREASURY_ADMIN]
- *   - transfer(referenceId, to, amount)                                 [SETTLEMENT_AGENT]
- *   - reconcile(referenceId)                                            [SETTLEMENT_AGENT]
- *   - burn(referenceId)                                                 [SETTLEMENT_AGENT]
- *
- * Amounts are scaled from fiat units to the contract's 18-decimal units.
+ * Roles used by the operator wallet (BLOCKCHAIN_PRIVATE_KEY):
+ *   TREASURY_ADMIN   registerPartner / removePartner, withdrawal admin calls
+ *   SETTLEMENT_AGENT transfer (self-granted by DEFAULT_ADMIN on first use)
+ * DAO votes are signed by each DAO member's own DAO_MEMBER wallet, never by the operator.
  */
-export class BlockchainService implements IBlockchainService {
-  private provider!: ethers.JsonRpcProvider;
-  private wallet!: ethers.Wallet;
-  private contract!: ethers.Contract;
-  private readonly mock: boolean;
-  private readonly decimals: number;
+export class BlockchainService {
+  private readonly provider = getProvider();
+  private readonly wallet = new ethers.Wallet(env.BLOCKCHAIN_PRIVATE_KEY, this.provider);
+  private readonly decimals = env.SETTLEMENT_TOKEN_DECIMALS;
+  private readonly contract = new ethers.Contract(
+    env.VITTAGEM_CONTRACT_ADDRESS,
+    SETTLEMENT_ABI,
+    new ResilientNonceSigner(this.wallet),
+  );
+  private readonly reader = new ethers.Contract(
+    env.VITTAGEM_CONTRACT_ADDRESS,
+    SETTLEMENT_ABI,
+    this.provider,
+  );
+  private cache = new Map<string, { exp: number; v?: unknown; p?: Promise<unknown> }>();
+
+  /** Short-lived read cache with in-flight de-duplication; cleared by every write. */
+  private cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
+    const hit = this.cache.get(key);
+    if (hit && hit.exp > Date.now()) return (hit.p ?? Promise.resolve(hit.v)) as Promise<T>;
+    const p = fn().then(
+      (v) => { this.cache.set(key, { exp: Date.now() + ttlMs, v }); return v; },
+      (e) => { this.cache.delete(key); throw e; },
+    );
+    this.cache.set(key, { exp: Date.now() + ttlMs, p });
+    return p;
+  }
+
+  /** Event lookups go to LOGS_RPC_URL when set; the main RPC may not serve eth_getLogs. */
+  private readonly logReader: ethers.Contract = env.LOGS_RPC_URL
+    ? new ethers.Contract(
+        env.VITTAGEM_CONTRACT_ADDRESS,
+        SETTLEMENT_ABI,
+        new ethers.JsonRpcProvider(env.LOGS_RPC_URL, ethers.Network.from(BigInt(env.CHAIN_ID)), { staticNetwork: ethers.Network.from(BigInt(env.CHAIN_ID)), batchMaxCount: 1 }),
+      )
+    : this.reader;
+  /** eth_getLogs is blocked or throttled on some public RPCs; stop trying for a while once it is refused. */
+  private logsDisabledUntil = 0;
   private rolesEnsured = false;
   private roleSetupPromise: Promise<void> | null = null;
-
-  // ABI subset of the deployed VittaGemsSettlement (+ inherited VittaGemsRBAC).
-  private static readonly ABI = [
-    // Settlement lifecycle
-    "function mintWithTreasuryApproval(uint256 _amount, address _partnerAddress, string _referenceId, string _corridor) external",
-    "function transfer(string _referenceId, address _to, uint256 _amount) external",
-    "function reconcile(string _referenceId) external",
-    "function burn(string _referenceId) external",
-    "function hold(string _referenceId, string _reason) external",
-    "function release(string _referenceId) external",
-    "function freeze(address _account, string _reason) external",
-    "function unfreeze(address _account) external",
-    // Partner management
-    "function registerPartner(address _partner, string _name) external",
-    "function removePartner(address _partner) external",
-    "function approvedPartners(address) view returns (bool)",
-    "function frozenAccounts(address) view returns (bool)",
-    // Views
-    "function getSettlement(string _referenceId) view returns (tuple(string referenceId, address partner, uint256 amount, uint8 status, uint256 createdAt, uint256 updatedAt, string corridor))",
-    "function getOutstandingBalance(address _partner) view returns (uint256)",
-    "function totalMinted() view returns (uint256)",
-    "function totalBurned() view returns (uint256)",
-    "function reserveLimit() view returns (uint256)",
-    "function perTransactionLimit() view returns (uint256)",
-    "function dailyLimit() view returns (uint256)",
-    // RBAC (from VittaGemsRBAC / AccessControl)
-    "function TREASURY_ADMIN() view returns (bytes32)",
-    "function SETTLEMENT_AGENT() view returns (bytes32)",
-    "function COMPLIANCE_OPERATOR() view returns (bytes32)",
-    "function assignRole(bytes32 _role, address _account) external",
-    "function hasRole(bytes32 role, address account) view returns (bool)",
-    // Events
-    "event MintCompleted(string indexed referenceId, address indexed partner, uint256 amount, uint256 timestamp)",
-    "event TransferSettled(string indexed referenceId, address indexed from, address indexed to, uint256 amount, uint256 timestamp)",
-    "event BurnCompleted(string indexed referenceId, address indexed partner, uint256 amount, uint256 timestamp)",
-  ];
-
-  constructor() {
-    this.mock = env.BLOCKCHAIN_MODE === "mock";
-    this.decimals = env.SETTLEMENT_TOKEN_DECIMALS;
-
-    if (this.mock) {
-      // Still derive a wallet so `signerAddress` is available, but never touch the network.
-      const provider = new ethers.JsonRpcProvider(env.QUORUM_RPC_URL);
-      this.provider = provider;
-      this.wallet = new ethers.Wallet(env.BLOCKCHAIN_PRIVATE_KEY, provider);
-      logger.warn(
-        "BlockchainService running in MOCK mode — no real transactions will be broadcast",
-      );
-      return;
-    }
-
-    // Pin a static network so ethers does not re-probe chainId on every call
-    // (GoQuorum's chainId/networkId reporting can otherwise trip auto-detection).
-    const network = new ethers.Network("quorum", BigInt(env.QUORUM_CHAIN_ID));
-    this.provider = new ethers.JsonRpcProvider(env.QUORUM_RPC_URL, network, {
-      staticNetwork: network,
-    });
-    this.wallet = new ethers.Wallet(env.BLOCKCHAIN_PRIVATE_KEY, this.provider);
-    this.contract = new ethers.Contract(
-      env.VITTAGEM_CONTRACT_ADDRESS,
-      BlockchainService.ABI,
-      new ResilientNonceSigner(this.wallet),
-    );
-  }
 
   get signerAddress(): string {
     return this.wallet.address;
   }
 
-  /** Scale a fiat/decimal amount string to the contract's uint256 units. */
-  private toUnits(amount: string): bigint {
+  toUnits(amount: string): bigint {
     return ethers.parseUnits(amount, this.decimals);
   }
 
-  private async txOverrides(): Promise<ethers.Overrides> {
-    if (this.mock || env.BLOCKCHAIN_MODE === "mock") {
-      return {};
-    }
-
-    // Custom Quorum (chainId 7001): zero-gas network
-    if (env.QUORUM_CHAIN_ID === 7001) {
-      return {
-        gasPrice: 0n,
-        type: 0,
-      };
-    }
-
-    // Ethereum Sepolia / EVM networks (e.g. chainId 11155111): EIP-1559
-    try {
-      const feeData = await this.provider.getFeeData();
-
-      if (env.QUORUM_CHAIN_ID === SEPOLIA_CHAIN_ID) {
-        const maxPriorityFeePerGas = [
-          ((feeData.maxPriorityFeePerGas ?? 0n) * 130n) / 100n,
-          SEPOLIA_MIN_PRIORITY_FEE_PER_GAS,
-        ].reduce((max, fee) => (fee > max ? fee : max));
-
-        let baseFeePerGas = 0n;
-        try {
-          baseFeePerGas =
-            (await this.provider.getBlock("latest"))?.baseFeePerGas ?? 0n;
-        } catch (error: any) {
-          logger.warn(
-            `Could not read latest Sepolia base fee: ${error.message}`,
-          );
-        }
-
-        const maxFeePerGas = [
-          ((feeData.maxFeePerGas ?? 0n) * 130n) / 100n,
-          baseFeePerGas * 2n + maxPriorityFeePerGas,
-          SEPOLIA_MIN_MAX_FEE_PER_GAS,
-        ].reduce((max, fee) => (fee > max ? fee : max));
-
-        return {
-          type: 2,
-          maxFeePerGas,
-          maxPriorityFeePerGas,
-        };
-      }
-
-      if (
-        feeData.maxFeePerGas !== null &&
-        feeData.maxPriorityFeePerGas !== null
-      ) {
-        return {
-          type: 2,
-          maxFeePerGas: (feeData.maxFeePerGas * 130n) / 100n,
-          maxPriorityFeePerGas: (feeData.maxPriorityFeePerGas * 130n) / 100n,
-        };
-      }
-
-      // Fallback for networks without EIP-1559 support
-      const gasPrice =
-        feeData.gasPrice ??
-        BigInt(await this.provider.send("eth_gasPrice", []));
-
-      return {
-        type: 0,
-        gasPrice: (gasPrice * 130n) / 100n,
-      };
-    } catch (err: any) {
-      logger.warn(`Could not fetch feeData for txOverrides: ${err.message}`);
-      if (env.QUORUM_CHAIN_ID === SEPOLIA_CHAIN_ID) {
-        return {
-          type: 2,
-          maxFeePerGas: SEPOLIA_MIN_MAX_FEE_PER_GAS,
-          maxPriorityFeePerGas: SEPOLIA_MIN_PRIORITY_FEE_PER_GAS,
-        };
-      }
-      return {};
-    }
+  fromUnits(amount: bigint): string {
+    return ethers.formatUnits(amount, this.decimals);
   }
+
+  // ── Startup preflight ─────────────────────────────────────────
+
   /**
-   * Verify the configured chain and contract are actually usable before serving traffic.
-   * Catches the common failure mode where the Quorum network is rebuilt and the
-   * previously deployed settlement contract no longer exists at the configured address.
+   * Fail fast when the chain or contracts are misconfigured:
+   *  1. RPC reachable and reporting CHAIN_ID
+   *  2. bytecode at VITTAGEM_CONTRACT_ADDRESS and KYC_REGISTRY_ADDRESS
+   *  3. VittaGemsSettlement.kycRegistry() == KYC_REGISTRY_ADDRESS
+   * Role gaps are logged as warnings (operations needing them are rejected by the contract).
    */
   async preflight(): Promise<void> {
-    if (this.mock) {
-      logger.warn("Blockchain preflight skipped - BLOCKCHAIN_MODE=mock");
-      return;
-    }
-
-    // 1. Chain reachable, and reporting the chain id we are configured for.
     let onChainId: number;
     try {
       onChainId = Number((await this.provider.getNetwork()).chainId);
+      await this.provider.getBlockNumber();
     } catch (error: any) {
       throw new AppError(
-        `Cannot reach the Quorum RPC at ${env.QUORUM_RPC_URL}: ${error.shortMessage || error.message}`,
+        `Cannot reach the EVM RPC at ${env.RPC_URL}: ${error.shortMessage || error.message}`,
         503,
         "CHAIN_UNREACHABLE",
       );
     }
-    if (onChainId !== env.QUORUM_CHAIN_ID) {
+    if (onChainId !== env.CHAIN_ID) {
       throw new AppError(
-        `Chain id mismatch: the node reports ${onChainId} but QUORUM_CHAIN_ID is ${env.QUORUM_CHAIN_ID}`,
+        `Chain id mismatch: the RPC reports ${onChainId} but CHAIN_ID is ${env.CHAIN_ID}`,
         500,
         "CHAIN_ID_MISMATCH",
       );
     }
 
-    // 2. The settlement contract still exists at the configured address.
-    const code = await this.provider.getCode(env.VITTAGEM_CONTRACT_ADDRESS);
-    if (code === "0x") {
+    const [settlementCode, kycCode] = await Promise.all([
+      this.provider.getCode(env.VITTAGEM_CONTRACT_ADDRESS),
+      this.provider.getCode(env.KYC_REGISTRY_ADDRESS),
+    ]);
+    if (settlementCode === "0x") {
       throw new AppError(
-        `No contract found at VITTAGEM_CONTRACT_ADDRESS ${env.VITTAGEM_CONTRACT_ADDRESS} on chain ${onChainId}. ` +
-          "If the Quorum network was rebuilt, redeploy the settlement contract and update VITTAGEM_CONTRACT_ADDRESS.",
+        `No contract bytecode at VITTAGEM_CONTRACT_ADDRESS ${env.VITTAGEM_CONTRACT_ADDRESS} on chain ${onChainId}`,
         500,
         "SETTLEMENT_CONTRACT_MISSING",
       );
     }
-
-    // 3. The operator can act as treasury (agent/compliance roles are self-granted later).
-    let isTreasury = false;
-    try {
-      isTreasury = await this.contract.hasRole(
-        await this.contract.TREASURY_ADMIN(),
-        this.wallet.address,
-      );
-    } catch {
-      /* a read failure here is already covered by the bytecode check above */
-    }
-    if (!isTreasury) {
-      logger.warn(
-        `Operator ${this.wallet.address} does not hold TREASURY_ADMIN on ` +
-          `${env.VITTAGEM_CONTRACT_ADDRESS} - mints will be rejected until it is granted.`,
-      );
-    }
-
-    // 4. Ensure redemption sink is partner-approved and KYC-verified.
-    try {
-      await this.ensureRedemptionSink();
-    } catch (error: any) {
-      logger.warn(
-        `Redemption sink setup warning during preflight: ${error?.message || error}`,
-      );
-    }
-
-    logger.info(
-      `Blockchain preflight OK - chain ${onChainId} via ${env.QUORUM_RPC_URL}, ` +
-        `settlement ${env.VITTAGEM_CONTRACT_ADDRESS}, operator ${this.wallet.address}` +
-        (isTreasury ? " (TREASURY_ADMIN)" : ""),
-    );
-  }
-
-  /**
-   * Grant the operator wallet the SETTLEMENT_AGENT and COMPLIANCE_OPERATOR roles
-   * if it doesn't already have them. The operator is DEFAULT_ADMIN (deployer),
-   * so it can grant roles to itself. Idempotent; runs at most once per process.
-   */
-  async ensureOperatorRoles(): Promise<void> {
-    if (this.mock || this.rolesEnsured) return;
-    if (this.roleSetupPromise) return this.roleSetupPromise;
-
-    const setup = this.configureOperatorRoles();
-    this.roleSetupPromise = setup;
-    try {
-      await setup;
-    } finally {
-      this.roleSetupPromise = null;
-    }
-  }
-
-  private async configureOperatorRoles(): Promise<void> {
-    try {
-      const me = this.wallet.address;
-      const [agentRole, complianceRole] = await Promise.all([
-        this.contract.SETTLEMENT_AGENT(),
-        this.contract.COMPLIANCE_OPERATOR(),
-      ]);
-
-      for (const [label, role] of [
-        ["SETTLEMENT_AGENT", agentRole],
-        ["COMPLIANCE_OPERATOR", complianceRole],
-      ] as const) {
-        const has = await this.contract.hasRole(role, me);
-        if (!has) {
-          logger.info(`Granting ${label} to operator ${me}`);
-          const tx = await this.contract.assignRole(
-            role,
-            me,
-            await this.txOverrides(),
-          );
-          await tx.wait();
-        }
-      }
-      this.rolesEnsured = true;
-    } catch (error: any) {
-      const reason =
-        error?.reason ||
-        error?.info?.error?.message ||
-        error?.error?.message ||
-        error?.shortMessage ||
-        error?.message ||
-        "unknown error";
-      logger.error("Failed to ensure operator roles", error);
+    if (kycCode === "0x") {
       throw new AppError(
-        `Unable to configure settlement operator roles: ${reason}`,
+        `No contract bytecode at KYC_REGISTRY_ADDRESS ${env.KYC_REGISTRY_ADDRESS} on chain ${onChainId}`,
         500,
-        "BLOCKCHAIN_ROLE_SETUP_FAILED",
+        "KYC_REGISTRY_MISSING",
       );
     }
-  }
 
-  async isPartnerApproved(partnerAddress: string): Promise<boolean> {
-    if (this.mock) return true;
-    return this.contract.approvedPartners(partnerAddress);
-  }
-
-  async registerPartner(partnerAddress: string, name: string): Promise<string> {
-    if (this.mock) return `0xmock_register_partner_${Date.now()}`;
-    try {
-      const tx = await this.contract.registerPartner(
-        partnerAddress,
-        name,
-        await this.txOverrides(),
+    const linked: string = await this.reader.kycRegistry();
+    if (linked.toLowerCase() !== env.KYC_REGISTRY_ADDRESS.toLowerCase()) {
+      throw new AppError(
+        `VittaGemsSettlement.kycRegistry() is ${linked}, but KYC_REGISTRY_ADDRESS is ${env.KYC_REGISTRY_ADDRESS}. ` +
+          "Call setKYCRegistry on the settlement contract or fix the configuration.",
+        500,
+        "KYC_REGISTRY_MISMATCH",
       );
-      const receipt = await tx.wait();
-      logger.info(
-        `Registered partner ${partnerAddress} ("${name}") in block ${receipt.blockNumber}`,
-      );
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("registerPartner", error);
     }
-  }
 
-  async mint(
-    referenceId: string,
-    partnerAddress: string,
-    amount: string,
-    corridor: string,
-  ): Promise<string> {
+    const warnings: string[] = [];
+    if (!(await this.hasRole("TREASURY_ADMIN", this.wallet.address))) {
+      warnings.push(`operator ${this.wallet.address} lacks TREASURY_ADMIN (registerPartner/withdrawal calls will revert)`);
+    }
+    if (!(await this.hasRole("SETTLEMENT_AGENT", this.wallet.address))) {
+      warnings.push(`operator lacks SETTLEMENT_AGENT (it will be self-granted on first use if it is DEFAULT_ADMIN)`);
+    }
+    for (const w of await kycComplianceService.preflightWarnings()) warnings.push(w);
+    for (const w of warnings) logger.warn(`Blockchain preflight: ${w}`);
+
     logger.info(
-      `MINT ${amount} -> ${partnerAddress} (ref=${referenceId}, corridor=${corridor})`,
+      `Blockchain preflight OK - chain ${onChainId} via ${env.RPC_URL}, settlement ${env.VITTAGEM_CONTRACT_ADDRESS}, ` +
+        `kycRegistry ${env.KYC_REGISTRY_ADDRESS}, operator ${this.wallet.address}`,
     );
-    if (this.mock) return `0xmock_mint_tx_hash_${Date.now()}`;
-    try {
-      const tx = await this.contract.mintWithTreasuryApproval(
-        this.toUnits(amount),
-        partnerAddress,
-        referenceId,
-        corridor,
-        await this.txOverrides(),
-      );
-      await tx.wait();
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("mint", error);
-    }
   }
 
-  async transfer(
-    referenceId: string,
-    toAddress: string,
-    amount: string,
-  ): Promise<string> {
-    logger.info(`TRANSFER ref=${referenceId} -> ${toAddress} amount=${amount}`);
-    if (this.mock) return `0xmock_transfer_tx_hash_${Date.now()}`;
-    try {
-      const tx = await this.contract.transfer(
-        referenceId,
-        toAddress,
-        this.toUnits(amount),
-        await this.txOverrides(),
-      );
-      await tx.wait();
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("transfer", error);
-    }
+  // ── Roles ─────────────────────────────────────────────────────
+
+  async hasRole(role: "TREASURY_ADMIN" | "SETTLEMENT_AGENT" | "COMPLIANCE_OPERATOR" | "DAO_MEMBER" | "PARTNER", account: string): Promise<boolean> {
+    return this.cached(`role:${role}:${account.toLowerCase()}`, 30_000, async () => {
+      const roleHash: string = await this.reader[role]();
+      return this.reader.hasRole(roleHash, account);
+    });
   }
 
-  async reconcile(referenceId: string): Promise<string> {
-    logger.info(`RECONCILE ref=${referenceId}`);
-    if (this.mock) return `0xmock_reconcile_tx_hash_${Date.now()}`;
-    try {
-      const tx = await this.contract.reconcile(referenceId, await this.txOverrides());
-      await tx.wait();
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("reconcile", error);
-    }
+  /** DEFAULT_ADMIN_ROLE holder: the only role that can assignRole / removeRole. */
+  async isDefaultAdmin(account: string): Promise<boolean> {
+    return this.cached(`admin:${account.toLowerCase()}`, 30_000, () => this.reader.hasRole(ethers.ZeroHash, account));
   }
 
-  async burn(referenceId: string): Promise<string> {
-    logger.info(`BURN ref=${referenceId}`);
-    if (this.mock) return `0xmock_burn_tx_hash_${Date.now()}`;
-    try {
-      const tx = await this.contract.burn(referenceId, await this.txOverrides());
-      await tx.wait();
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("burn", error);
-    }
+  async getRoleHash(role: "TREASURY_ADMIN" | "SETTLEMENT_AGENT" | "COMPLIANCE_OPERATOR" | "DAO_MEMBER" | "PARTNER"): Promise<string> {
+    return this.cached(`rolehash:${role}`, 3_600_000, () => this.reader[role]());
   }
 
-  /** The address a redeemed settlement is moved to before being burned. */
-  get redemptionSink(): string {
-    return env.REDEMPTION_SINK_ADDRESS || this.wallet.address;
-  }
-
-  /**
-   * Ensure that the redemption sink is ready to receive redeemed settlements on-chain:
-   * 1. Registered as an approved partner on the settlement contract.
-   * 2. Has an active KYC verification on the KYC compliance registry.
-   */
-  async ensureRedemptionSink(): Promise<void> {
-    if (this.mock) return;
-    const sink = this.redemptionSink;
-
-    if (!(await this.isPartnerApproved(sink))) {
-      logger.info(`Registering redemption sink ${sink} as approved partner...`);
-      await this.registerPartner(sink, "VittaGems Redemption");
-    }
-
-    try {
-      const kyc = await kycComplianceService.getIdentity(sink);
-      if (!kyc.isVerified) {
-        logger.info(
-          `Redemption sink ${sink} is not KYC verified on-chain. Setting KYC identity...`,
-        );
-        const validUntil =
-          Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 3600; // 10 years
-        const claimsHash = ethers.keccak256(
-          ethers.toUtf8Bytes(
-            `vittagems-redemption-sink-${sink.toLowerCase()}`,
-          ),
-        );
-        await kycComplianceService.setIdentity(sink, validUntil, claimsHash);
-        logger.info(
-          `Redemption sink ${sink} KYC verification established on-chain.`,
-        );
-      }
-    } catch (error: any) {
-      logger.warn(
-        `Could not verify/set KYC for redemption sink ${sink}: ${error?.message || error}`,
-      );
-    }
-  }
-
-  /**
-   * Ensure that an active whitelisted partner wallet has valid on-chain KYC identity.
-   * If the partner does not yet have an on-chain KYC identity, automatically attest it
-   * using the operator's CLAIM_ISSUER_ROLE on KYCComplianceRegistry.
-   */
-  async ensurePartnerKyc(partnerAddress: string): Promise<void> {
-    if (this.mock) return;
-    try {
-      const kyc = await kycComplianceService.getIdentity(partnerAddress);
-      if (!kyc.isVerified) {
-        logger.info(
-          `Partner ${partnerAddress} is active but lacks on-chain KYC. Attesting KYC identity...`,
-        );
-        const validUntil =
-          Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 3600; // 10 years
-        const claimsHash = ethers.keccak256(
-          ethers.toUtf8Bytes(
-            `whitelisted-partner-${partnerAddress.toLowerCase()}`,
-          ),
-        );
-        await kycComplianceService.setIdentity(
-          partnerAddress,
-          validUntil,
-          claimsHash,
-        );
-        logger.info(`On-chain KYC attested for partner ${partnerAddress}`);
-      }
-    } catch (error: any) {
-      logger.warn(
-        `Could not verify/attest KYC for partner ${partnerAddress}: ${error?.message || error}`,
-      );
-    }
-  }
-
-  /**
-   * Close a settlement after its off-chain fiat payout has been confirmed sent.
-   *
-   * The deployed contract cannot burn a still-MINTED settlement, so this walks it
-   * through the required lifecycle before burning:
-   *   MINTED -> transfer(to = redemption sink) -> TRANSFERRED
-   *          -> reconcile()                     -> PAYOUT_CONFIRMED  ("funds sent")
-   *          -> burn()                          -> CLOSED
-   * Any already-advanced status is handled idempotently. Returns the burn tx hash.
-   */
-  async closeSettlementForWithdrawal(
-    referenceId: string,
-    opts: { releaseWithdrawalHold?: boolean } = {},
-  ): Promise<string> {
-    if (this.mock) return `0xmock_burn_tx_hash_${Date.now()}`;
-
-    const sink = this.redemptionSink;
-    await this.ensureRedemptionSink();
-
-    let s = await this.getSettlement(referenceId);
-    if (!s.exists) {
-      throw new AppError(
-        `Settlement ${referenceId} not found on-chain`,
-        404,
-        "SETTLEMENT_NOT_FOUND",
-      );
-    }
-    if (s.status === "CLOSED") {
-      logger.info(`Settlement ${referenceId} is already closed on-chain.`);
-      return "0x0000000000000000000000000000000000000000000000000000000000000000";
-    }
-    // A hold placed by the DAO withdrawal flow is ours to lift once the DAO approves.
-    // Any other hold (or a freeze) is a compliance action and must not be bypassed.
-    if (s.status === "ON_HOLD" && opts.releaseWithdrawalHold) {
-      await this.releaseHold(referenceId);
-      s = await this.getSettlement(referenceId);
-    }
-    if (s.status === "ON_HOLD" || s.status === "FROZEN") {
-      throw new AppError(
-        `Settlement ${referenceId} is ${s.status}; resolve compliance first`,
-        409,
-        "SETTLEMENT_BLOCKED",
-      );
-    }
-
-    if (s.status === "MINTED") {
-      // Automatically ensure partner has on-chain KYC identity before initiating transfer
-      await this.ensurePartnerKyc(s.partner);
-      const partnerKyc = await kycComplianceService.getIdentity(s.partner);
-      if (!partnerKyc.isVerified) {
+  /** Grant the operator SETTLEMENT_AGENT (needs DEFAULT_ADMIN). Idempotent, once per process. */
+  async ensureOperatorRoles(): Promise<void> {
+    if (this.rolesEnsured) return;
+    if (this.roleSetupPromise) return this.roleSetupPromise;
+    this.roleSetupPromise = (async () => {
+      try {
+        if (!(await this.hasRole("SETTLEMENT_AGENT", this.wallet.address))) {
+          logger.info(`Granting SETTLEMENT_AGENT to operator ${this.wallet.address}`);
+          const role: string = await this.reader.SETTLEMENT_AGENT();
+          await this.send("assignRole(SETTLEMENT_AGENT)", "assignRole", [role, this.wallet.address]);
+        }
+        this.rolesEnsured = true;
+      } catch (error: any) {
         throw new AppError(
-          `Settlement partner ${s.partner} requires active KYC verification on-chain before withdrawal settlement can be closed`,
-          409,
-          "KYC_VERIFICATION_REQUIRED",
+          `Unable to configure the operator's SETTLEMENT_AGENT role: ${revertReason(error)}`,
+          500,
+          "BLOCKCHAIN_ROLE_SETUP_FAILED",
         );
+      } finally {
+        this.roleSetupPromise = null;
       }
-      // Transfer the exact settlement amount (contract requires an exact match).
-      const amount = ethers.formatUnits(s.amount, this.decimals);
-      await this.transfer(referenceId, sink, amount);
-      s = await this.getSettlement(referenceId);
-    }
+    })();
+    return this.roleSetupPromise;
+  }
 
-    if (s.status === "TRANSFERRED") {
-      await this.reconcile(referenceId);
-      s = await this.getSettlement(referenceId);
-    }
+  // ── Partner state & KYC gate ──────────────────────────────────
 
-    // Status is now PAYOUT_CONFIRMED (or was already) -> safe to burn.
-    return this.burn(referenceId);
+  async isPartnerApproved(address: string): Promise<boolean> {
+    return this.reader.approvedPartners(address);
+  }
+
+  async isFrozen(address: string): Promise<boolean> {
+    return this.reader.frozenAccounts(address);
   }
 
   /**
-   * Lock a settlement on-chain while a withdrawal is being verified. `ON_HOLD`
-   * settlements cannot be transferred, so the funds cannot be spent twice.
+   * Real on-chain eligibility check used before any mint / transfer / withdrawal is
+   * submitted: approvedPartners(address) && kycRegistry.isVerified(address) && !frozen.
    */
-  async hold(referenceId: string, reason: string): Promise<string> {
-    logger.info(`HOLD ref=${referenceId} (${reason})`);
-    if (this.mock) return `0xmock_hold_tx_hash_${Date.now()}`;
-    try {
-      const tx = await this.contract.hold(
-        referenceId,
-        reason,
-        await this.txOverrides(),
+  async assertPartnerEligible(address: string, role = "partner"): Promise<void> {
+    const [approved, frozen, verified] = await Promise.all([
+      this.isPartnerApproved(address),
+      this.isFrozen(address),
+      kycComplianceService.isVerified(address),
+    ]);
+    if (!approved) {
+      throw new ForbiddenError(
+        `The ${role} wallet ${address} is not an approved partner on-chain (registerPartner has not been executed).`,
+        "PARTNER_NOT_APPROVED_ONCHAIN",
       );
-      await tx.wait();
-      return tx.hash;
-    } catch (error: any) {
-      throw this.wrap("hold", error);
+    }
+    if (frozen) {
+      throw new ForbiddenError(`The ${role} wallet ${address} is frozen on-chain.`, "ACCOUNT_FROZEN");
+    }
+    if (!verified) {
+      throw new ForbiddenError(
+        `The ${role} wallet ${address} has no valid KYC attestation on the KYC registry (isVerified is false or expired).`,
+        "KYC_VERIFICATION_REQUIRED",
+      );
     }
   }
 
+  // ── Transactions ──────────────────────────────────────────────
+
   /**
-   * Lift a withdrawal hold, returning the settlement to MINTED so its owner can use it again.
-   * Returns null (no transaction) when the settlement is not on hold, so it is safe to call twice.
+   * Execute `fn` on the contract: dry-run first (so a revert surfaces its `require`
+   * message without spending gas), then broadcast, wait for the receipt and parse events.
+   * `contract` defaults to the operator-signed instance; DAO votes pass a member-signed one.
    */
-  async releaseHold(referenceId: string): Promise<string | null> {
-    logger.info(`RELEASE ref=${referenceId}`);
-    if (this.mock) return `0xmock_release_tx_hash_${Date.now()}`;
-    const s = await this.getSettlement(referenceId);
-    if (s.status !== "ON_HOLD") {
-      logger.warn(
-        `Release skipped: settlement ${referenceId} is ${s.status}, not ON_HOLD`,
-      );
-      return null;
-    }
+  private async send(
+    op: string,
+    fn: string,
+    args: unknown[],
+    contract: ethers.Contract = this.contract,
+  ): Promise<TxResult> {
     try {
-      const tx = await this.contract.release(referenceId, await this.txOverrides());
-      await tx.wait();
-      return tx.hash;
+      await contract.getFunction(fn).staticCall(...args);
+      const tx = await contract.getFunction(fn)(...args, await txOverrides(this.provider));
+      // Poll for the receipt ourselves: public RPCs rate-limit, and a transient 429 must not turn a
+      // transaction that is already broadcast into a reported failure.
+      const receipt = await this.waitForReceipt(tx.hash);
+      if (!receipt || receipt.status !== 1) {
+        throw new Error(`transaction ${tx.hash} reverted`);
+      }
+      this.cache.clear(); // chain state changed
+      logger.info(`${op} confirmed in block ${receipt.blockNumber} (tx ${tx.hash})`);
+      return {
+        txHash: tx.hash,
+        blockNumber: receipt.blockNumber,
+        events: this.parseEvents(receipt.logs),
+      };
     } catch (error: any) {
-      throw this.wrap("release", error);
+      throw chainError(op, error);
     }
   }
+
+  /** Wait for a mined receipt, tolerating RPC errors and rate limits (backs off, gives up after ~4 min). */
+  private async waitForReceipt(hash: string) {
+    const deadline = Date.now() + 240_000;
+    let delay = 2500;
+    while (Date.now() < deadline) {
+      try {
+        const receipt = await this.provider.getTransactionReceipt(hash);
+        if (receipt) return receipt;
+      } catch (error: any) {
+        logger.warn(`Receipt lookup for ${hash} failed (${String(error?.shortMessage || error?.message).slice(0, 80)}); retrying`);
+        delay = Math.min(delay * 1.5, 10_000);
+      }
+      await new Promise((r) => setTimeout(r, delay));
+    }
+    throw new Error(`Timed out waiting for transaction ${hash} to be mined`);
+  }
+
+  /** Decode the settlement contract's events from receipt logs. */
+  parseEvents(logs: ReadonlyArray<{ topics: ReadonlyArray<string>; data: string; address?: string }>): ParsedEvent[] {
+    const out: ParsedEvent[] = [];
+    for (const log of logs) {
+      if (log.address && log.address.toLowerCase() !== env.VITTAGEM_CONTRACT_ADDRESS.toLowerCase()) continue;
+      try {
+        const parsed = this.reader.interface.parseLog({ topics: [...log.topics], data: log.data });
+        if (!parsed) continue;
+        const args: Record<string, any> = {};
+        parsed.fragment.inputs.forEach((input, i) => {
+          args[input.name] = parsed.args[i];
+        });
+        out.push({ name: parsed.name, args });
+      } catch {
+        /* a log from another contract */
+      }
+    }
+    return out;
+  }
+
+  /** Member-signed contract instance for DAO voting. */
+  private asSigner(signer: ethers.Signer): ethers.Contract {
+    return this.contract.connect(signer) as ethers.Contract;
+  }
+
+  registerPartner(partner: string, name: string) {
+    return this.send("registerPartner", "registerPartner", [partner, name]);
+  }
+
+  removePartner(partner: string) {
+    return this.send("removePartner", "removePartner", [partner]);
+  }
+
+  submitDepositProposal(a: {
+    referenceId: string;
+    partnerAddress: string;
+    amount: string;
+    corridor: string;
+    bankReference: string;
+    proofHash: string;
+  }) {
+    logger.info(`SUBMIT DEPOSIT PROPOSAL ${a.amount} -> ${a.partnerAddress} (ref=${a.referenceId})`);
+    return this.send("submitDepositProposal", "submitDepositProposal", [
+      a.referenceId,
+      a.partnerAddress,
+      this.toUnits(a.amount),
+      a.corridor,
+      a.bankReference,
+      a.proofHash,
+    ]);
+  }
+
+  voteOnDeposit(signer: ethers.Signer, referenceId: string, approve: boolean, comment: string) {
+    return this.send("voteOnDeposit", "voteOnDeposit", [referenceId, approve, comment], this.asSigner(signer));
+  }
+
+  expireDepositProposal(referenceId: string) {
+    return this.send("expireDepositProposal", "expireDepositProposal", [referenceId]);
+  }
+
+  transfer(referenceId: string, to: string, amount: string) {
+    logger.info(`TRANSFER ref=${referenceId} -> ${to} amount=${amount}`);
+    return this.send("transfer", "transfer", [referenceId, to, this.toUnits(amount)]);
+  }
+
+  requestWithdrawal(referenceId: string, windowSeconds = 0) {
+    return this.send("requestWithdrawal", "requestWithdrawal", [referenceId, BigInt(windowSeconds)]);
+  }
+
+  submitWithdrawalPayoutProof(referenceId: string, payoutBankReference: string, payoutProofHash: string) {
+    return this.send("submitWithdrawalPayoutProof", "submitWithdrawalPayoutProof", [
+      referenceId,
+      payoutBankReference,
+      payoutProofHash,
+    ]);
+  }
+
+  extendWithdrawalWindow(referenceId: string) {
+    return this.send("extendWithdrawalWindow", "extendWithdrawalWindow", [referenceId]);
+  }
+
+  voteOnWithdrawal(signer: ethers.Signer, referenceId: string, approve: boolean, comment: string) {
+    return this.send("voteOnWithdrawal", "voteOnWithdrawal", [referenceId, approve, comment], this.asSigner(signer));
+  }
+
+  expireWithdrawalProposal(referenceId: string) {
+    return this.send("expireWithdrawalProposal", "expireWithdrawalProposal", [referenceId]);
+  }
+
+  // ── Reads ─────────────────────────────────────────────────────
 
   async getSettlement(referenceId: string): Promise<OnChainSettlement> {
-    if (this.mock) {
-      return {
-        referenceId,
-        partner: ethers.ZeroAddress,
-        amount: 0n,
-        status: "MINTED",
-        createdAt: 0n,
-        updatedAt: 0n,
-        corridor: "",
-        exists: true,
-      };
-    }
-    const s = await this.contract.getSettlement(referenceId);
+    const s = await this.cached(`settlement:${referenceId}`, 4_000, () => this.reader.getSettlement(referenceId));
     return {
       referenceId: s.referenceId,
       partner: s.partner,
@@ -684,19 +448,132 @@ export class BlockchainService implements IBlockchainService {
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       corridor: s.corridor,
+      bankReference: s.bankReference,
+      proofHash: s.proofHash,
       exists: s.createdAt > 0n,
     };
   }
 
-  async getOutstandingBalance(address: string): Promise<bigint> {
-    if (this.mock) return 0n;
-    return this.contract.getOutstandingBalance(address);
+  async getDepositProposal(referenceId: string): Promise<OnChainDepositProposal> {
+    const p = await this.reader.getDepositProposal(referenceId);
+    const status = PROPOSAL_STATUS[Number(p.status)];
+    return {
+      referenceId: p.referenceId,
+      partner: p.partner,
+      amount: p.amount,
+      corridor: p.corridor,
+      bankReference: p.bankReference,
+      proofHash: p.proofHash,
+      approvals: Number(p.approvals),
+      rejections: Number(p.rejections),
+      expiresAt: new Date(Number(p.expiresAt) * 1000),
+      status,
+      exists: status !== "NONE",
+    };
   }
 
-  async getTransactionStatus(
-    txHash: string,
-  ): Promise<"PENDING" | "CONFIRMED" | "FAILED"> {
-    if (this.mock) return "CONFIRMED";
+  async getWithdrawalProposal(referenceId: string): Promise<OnChainWithdrawalProposal> {
+    const p = await this.reader.getWithdrawalProposal(referenceId);
+    const status = PROPOSAL_STATUS[Number(p.status)];
+    return {
+      referenceId: p.referenceId,
+      partner: p.partner,
+      amount: p.amount,
+      payoutBankReference: p.payoutBankReference,
+      payoutProofHash: p.payoutProofHash,
+      payoutProofSubmitted: p.payoutProofSubmitted,
+      approvals: Number(p.approvals),
+      rejections: Number(p.rejections),
+      expiresAt: new Date(Number(p.expiresAt) * 1000),
+      extensionsUsed: Number(p.extensionsUsed),
+      previousStatus: SETTLEMENT_STATUS[Number(p.previousStatus)],
+      status,
+      exists: status !== "NONE",
+    };
+  }
+
+  async getDaoConfig(): Promise<DaoChainConfig> {
+    return this.cached("daoconfig", 30_000, () => this.readDaoConfig());
+  }
+
+  private async readDaoConfig(): Promise<DaoChainConfig> {
+    const [quorum, dw, ww, ext, max] = await Promise.all([
+      this.reader.daoQuorum(),
+      this.reader.depositVotingWindow(),
+      this.reader.withdrawalVotingWindow(),
+      this.reader.withdrawalExtensionDuration(),
+      this.reader.maxWithdrawalExtensions(),
+    ]);
+    return {
+      quorum: Number(quorum),
+      depositWindowSeconds: Number(dw),
+      withdrawalWindowSeconds: Number(ww),
+      extensionSeconds: Number(ext),
+      maxExtensions: Number(max),
+    };
+  }
+
+  async getOutstandingBalance(address: string): Promise<bigint> {
+    return this.reader.getOutstandingBalance(address);
+  }
+
+  /** The chain's clock: what the contract compares expiries against. */
+  async getChainTimestamp(): Promise<number> {
+    return this.cached("chaintime", 5_000, () => this.readChainTimestamp());
+  }
+
+  private async readChainTimestamp(): Promise<number> {
+    const block = await this.provider.getBlock("latest");
+    return block?.timestamp ?? Math.floor(Date.now() / 1000);
+  }
+
+  /**
+   * Find the transaction that emitted `eventName` for a reference. Used to record the
+   * hash of a terminal vote that was cast outside this API (e.g. directly on-chain).
+   */
+  async findEventTx(eventName: string, referenceId: string): Promise<string | null> {
+    // Retried: public RPCs rate-limit eth_getLogs, and a miss here would leave a confirmed
+    // mint / burn without its transaction hash.
+    if (Date.now() < this.logsDisabledUntil) return null;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        const filter = this.logReader.filters[eventName](referenceId);
+        const latest = await (this.logReader.runner!.provider as ethers.Provider).getBlockNumber();
+        // Newest first in bounded windows: public RPCs cap the range of an eth_getLogs query.
+        for (let to = latest, i = 0; i < 6 && to > 0; i++, to -= 5000) {
+          const logs = await this.logReader.queryFilter(filter, Math.max(to - 4999, 0), to);
+          if (logs.length) return logs[logs.length - 1].transactionHash;
+        }
+        return null;
+      } catch (error: any) {
+        const msg = String(error.shortMessage || error.message);
+        logger.warn(`Could not look up ${eventName} for ${referenceId} (attempt ${attempt}): ${msg.slice(0, 100)}`);
+        if (/403|forbidden|not allowed|-32601|method not found/i.test(msg)) {
+          logger.warn('This RPC does not serve eth_getLogs; transaction hashes will be read from vote receipts instead. Use an RPC with log access (Alchemy/Infura) for full coverage.');
+          this.logsDisabledUntil = Date.now() + 10 * 60_000;
+          return null;
+        }
+        if (attempt < 4) await new Promise((r) => setTimeout(r, attempt * 2000));
+      }
+    }
+    return null;
+  }
+
+  /** The mined receipt of a transaction (null while pending), as needed to verify a browser-signed vote. */
+  async getReceipt(txHash: string) {
+    let receipt: ethers.TransactionReceipt | null;
+    try {
+      receipt = await this.provider.getTransactionReceipt(txHash);
+    } catch (error: any) {
+      // Public RPCs refuse receipts older than ~128 blocks; the log RPC keeps history.
+      const reader = env.LOGS_RPC_URL ? (this.logReader.runner!.provider as ethers.Provider) : null;
+      if (!reader) throw error;
+      receipt = await reader.getTransactionReceipt(txHash);
+    }
+    return receipt ? { status: receipt.status, to: receipt.to, from: receipt.from, logs: receipt.logs } : null;
+  }
+
+  async getTransactionStatus(txHash: string): Promise<"PENDING" | "CONFIRMED" | "FAILED"> {
     try {
       const receipt = await this.provider.getTransactionReceipt(txHash);
       if (!receipt) return "PENDING";
@@ -706,50 +583,6 @@ export class BlockchainService implements IBlockchainService {
       return "PENDING";
     }
   }
-
-  private wrap(op: string, error: any): AppError {
-    // Detect out-of-gas reverts where gasUsed hits or exceeds gasLimit
-    const gasUsed = error?.receipt?.gasUsed ? BigInt(error.receipt.gasUsed) : null;
-    const gasLimit = error?.transaction?.gasLimit ? BigInt(error.transaction.gasLimit) : null;
-    if (gasUsed !== null && gasLimit !== null && gasUsed >= gasLimit) {
-      logger.error(`Blockchain ${op} ran out of gas: gasUsed=${gasUsed}, gasLimit=${gasLimit}`);
-      return new AppError(
-        `Blockchain ${op} transaction ran out of gas (gasUsed: ${gasUsed}). Gas limit buffer has been increased.`,
-        500,
-        "OUT_OF_GAS",
-      );
-    }
-
-    const reason =
-      error?.reason ||
-      error?.info?.error?.message ||
-      error?.error?.message ||
-      error?.shortMessage ||
-      error?.message ||
-      "unknown error";
-
-    // GoQuorum rejects transactions from accounts absent from permission-config.json.
-    // Surface that distinctly - it is a network configuration problem, not a contract error.
-    if (/does not have permission/i.test(String(reason))) {
-      logger.error(
-        `Blockchain ${op} rejected by network permissioning: ${reason}`,
-      );
-      return new AppError(
-        `Blockchain ${op} rejected: operator ${this.wallet.address} is not permissioned on this network. ` +
-          "Add it to permission-config.json (GoQuorum Permissioning v2) and restart the nodes.",
-        500,
-        "ACCOUNT_NOT_PERMISSIONED",
-      );
-    }
-
-    logger.error(`Blockchain ${op} failed: ${reason}`, error);
-    return new AppError(
-      `Blockchain ${op} transaction failed: ${reason}`,
-      500,
-      "BLOCKCHAIN_ERROR",
-    );
-  }
 }
 
-// Export a singleton instance for simplicity
 export const blockchainService = new BlockchainService();

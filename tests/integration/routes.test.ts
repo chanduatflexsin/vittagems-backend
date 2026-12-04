@@ -2,6 +2,16 @@ import request from 'supertest';
 import app from '../../src/app';
 import { prismaMock } from '../setup';
 import { transactionQueue } from '../../src/workers/transaction.worker';
+import { ADDR, settlement } from '../helpers/chain';
+
+jest.mock('../../src/blockchain/BlockchainService', () => ({
+  blockchainService: require('../helpers/chain').makeBlockchainMock(),
+}));
+jest.mock('../../src/blockchain/KYCComplianceService', () => ({ kycComplianceService: {} }));
+jest.mock('../../src/modules/webhooks/webhook.service', () => ({ WebhookService: { dispatch: jest.fn() } }));
+import { blockchainService } from '../../src/blockchain/BlockchainService';
+const chain = blockchainService as any;
+const ACTIVE_WALLET = { status: 'ACTIVE' } as any;
 
 const RAW_API_KEY = 'vg_live_testkey';
 const AUTH_HEADER = `Bearer ${RAW_API_KEY}`;
@@ -126,18 +136,27 @@ describe('POST /api/v1/deposits', () => {
     expect(res.status).toBe(401);
   });
 
-  it('registers a mock deposit as VERIFIED', async () => {
+  it('requires a real bank reference', async () => {
     mockAuthenticatedClient();
-    prismaMock.deposit.findUnique.mockResolvedValue(null);
-    prismaMock.deposit.create.mockResolvedValue({ id: 'dep-1', referenceId: 'ref-1', status: 'VERIFIED' } as any);
-
     const res = await request(app)
       .post('/api/v1/deposits')
       .set('Authorization', AUTH_HEADER)
       .send({ amount: '100', currency: 'USD', referenceId: 'ref-1' });
+    expect(res.status).toBe(400);
+  });
+
+  it('records a deposit as PENDING_VERIFICATION (nothing is trusted or minted)', async () => {
+    mockAuthenticatedClient();
+    prismaMock.deposit.findUnique.mockResolvedValue(null);
+    prismaMock.deposit.create.mockResolvedValue({ id: 'dep-1', referenceId: 'ref-1', status: 'PENDING_VERIFICATION' } as any);
+
+    const res = await request(app)
+      .post('/api/v1/deposits')
+      .set('Authorization', AUTH_HEADER)
+      .send({ amount: '100', currency: 'USD', referenceId: 'ref-1', bankReference: 'UTR-1' });
 
     expect(res.status).toBe(201);
-    expect(res.body.data.status).toBe('VERIFIED');
+    expect(res.body.data.status).toBe('PENDING_VERIFICATION');
   });
 
   it('returns 409 for a duplicate referenceId', async () => {
@@ -147,14 +166,14 @@ describe('POST /api/v1/deposits', () => {
     const res = await request(app)
       .post('/api/v1/deposits')
       .set('Authorization', AUTH_HEADER)
-      .send({ amount: '100', referenceId: 'ref-1' });
+      .send({ amount: '100', referenceId: 'ref-1', bankReference: 'UTR-1' });
 
     expect(res.status).toBe(409);
   });
 });
 
 describe('POST /api/v1/mint', () => {
-  const validBody = { amount: '50', referenceId: 'ref-1', toAddress: '0xdead' };
+  const validBody = { amount: '50', referenceId: 'ref-1', toAddress: ADDR.partnerA };
 
   it('requires the MINT scope', async () => {
     mockAuthenticatedClient({ permissions: [] });
@@ -206,12 +225,15 @@ describe('POST /api/v1/mint', () => {
     expect(res.status).toBe(404);
   });
 
-  it('accepts a valid mint request and queues the blockchain job (202)', async () => {
+  it('accepts a valid mint request and queues submitDepositProposal (202)', async () => {
     mockAuthenticatedClient({ clientId: 'client-1', permissions: ['MINT'] });
     prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'acc-1' } as any);
     prismaMock.transaction.findUnique.mockResolvedValue(null); // idempotency: key unused
-    prismaMock.deposit.findUnique.mockResolvedValue({ id: 'dep-1', status: 'VERIFIED', amount: '50' } as any);
-    prismaMock.transaction.findFirst.mockResolvedValue(null); // no existing mint for this deposit
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(ACTIVE_WALLET);
+    prismaMock.deposit.findUnique.mockResolvedValue({ id: 'dep-1', clientId: 'client-1', status: 'PENDING_VERIFICATION', amount: '50', referenceId: 'ref-1', bankReference: 'UTR-1' } as any);
+    prismaMock.proofDocument.findMany.mockResolvedValue([{ sha256: 'ab'.repeat(32) }] as any);
+    prismaMock.transaction.findFirst.mockResolvedValue(null);
+    prismaMock.proposal.create.mockResolvedValue({ id: 'prop-1', state: 'QUEUED' } as any);
     prismaMock.transaction.create.mockResolvedValue({ id: 'tx-1', status: 'PENDING' } as any);
 
     const res = await request(app)
@@ -222,11 +244,11 @@ describe('POST /api/v1/mint', () => {
 
     expect(res.status).toBe(202);
     expect(res.body.data.transactionId).toBe('tx-1');
-    expect(transactionQueue.add).toHaveBeenCalledWith('process-mint', {
-      transactionId: 'tx-1',
-      toAddress: '0xdead',
-      amount: '50',
-    });
+    expect(res.body.data.proofHash).toBe('0x' + 'ab'.repeat(32));
+    expect(chain.assertPartnerEligible).toHaveBeenCalledWith(ADDR.partnerA, 'destination');
+    expect(transactionQueue.add).toHaveBeenCalledWith('process-mint', expect.objectContaining({
+      transactionId: 'tx-1', proposalId: 'prop-1', referenceId: 'ref-1', toAddress: ADDR.partnerA, bankReference: 'UTR-1',
+    }));
   });
 
   it('short-circuits with the cached transaction on a repeated Idempotency-Key', async () => {
@@ -286,13 +308,14 @@ describe('POST /api/v1/transfers', () => {
       .post('/api/v1/transfers')
       .set('Authorization', AUTH_HEADER)
       .set('Idempotency-Key', 'idem-key-12345')
-      .send({ amount: '10', fromAddress: '0xfrom', toAddress: '0xto' });
+      .send({ amount: '10', fromAddress: ADDR.partnerA, toAddress: ADDR.partnerB });
 
     expect(res.status).toBe(403);
   });
 
   it('rejects a fromAddress the client does not own', async () => {
     mockAuthenticatedClient({ permissions: ['TRANSFER'] });
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(ACTIVE_WALLET);
     prismaMock.blockchainAccount.findFirst
       .mockResolvedValueOnce({ id: 'acc-1' } as any) // requireBlockchainAccess: has *some* account
       .mockResolvedValueOnce(null); // TransferService: doesn't own this specific fromAddress
@@ -301,14 +324,16 @@ describe('POST /api/v1/transfers', () => {
       .post('/api/v1/transfers')
       .set('Authorization', AUTH_HEADER)
       .set('Idempotency-Key', 'idem-key-12345')
-      .send({ amount: '10', fromAddress: '0xnotmine', toAddress: '0xto', referenceId: 'VG-REF-1' });
+      .send({ amount: '10', fromAddress: ADDR.partnerA, toAddress: ADDR.partnerB, referenceId: 'VG-REF-1' });
 
     expect(res.status).toBe(403);
   });
 
   it('accepts a valid transfer request (202)', async () => {
     mockAuthenticatedClient({ permissions: ['TRANSFER'] });
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'acc-1', address: '0xfrom' } as any);
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(ACTIVE_WALLET);
+    chain.getSettlement.mockResolvedValue(settlement({ amount: 10n ** 19n }));
+    prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'acc-1', address: ADDR.partnerA } as any);
     prismaMock.transaction.findUnique.mockResolvedValue(null);
     prismaMock.transaction.create.mockResolvedValue({ id: 'tx-1', status: 'PENDING' } as any);
 
@@ -316,7 +341,7 @@ describe('POST /api/v1/transfers', () => {
       .post('/api/v1/transfers')
       .set('Authorization', AUTH_HEADER)
       .set('Idempotency-Key', 'idem-key-12345')
-      .send({ amount: '10', fromAddress: '0xfrom', toAddress: '0xto', referenceId: 'VG-REF-1' });
+      .send({ amount: '10', fromAddress: ADDR.partnerA, toAddress: ADDR.partnerB, referenceId: 'VG-REF-1' });
 
     expect(res.status).toBe(202);
     expect(res.body.data.transactionId).toBe('tx-1');
@@ -364,6 +389,7 @@ describe('POST /api/v1/withdrawals', () => {
 
   it('returns 403 (via the controller, not just the middleware) when the service rejects the specific fromAddress', async () => {
     mockAuthenticatedClient({ permissions: ['WITHDRAW'] });
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(ACTIVE_WALLET);
     // requireBlockchainAccess (middleware) sees *some* active account and lets the request through,
     // but WithdrawalService's stricter address-scoped ownership check rejects it.
     prismaMock.blockchainAccount.findFirst
@@ -374,61 +400,45 @@ describe('POST /api/v1/withdrawals', () => {
       .post('/api/v1/withdrawals')
       .set('Authorization', AUTH_HEADER)
       .set('Idempotency-Key', 'idem-key-12345')
-      .send({ amount: '20', bankDetails: {}, fromAddress: '0xnotmine', referenceId: 'VG-REF-1' });
+      .send({ amount: '20', bankDetails: {}, fromAddress: ADDR.partnerA, referenceId: 'VG-REF-1' });
 
     expect(res.status).toBe(403);
   });
 
-  it('creates a withdrawal request (202) when authorized', async () => {
+  it('queues the on-chain lock (requestWithdrawal) and returns LOCK_PENDING (202)', async () => {
     mockAuthenticatedClient({ permissions: ['WITHDRAW'] });
-    prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'acc-1', address: '0xfrom' } as any);
+    prismaMock.whitelistedWallet.findUnique.mockResolvedValue(ACTIVE_WALLET);
+    prismaMock.blockchainAccount.findFirst.mockResolvedValue({ id: 'acc-1', address: ADDR.partnerA } as any);
     prismaMock.transaction.findUnique.mockResolvedValue(null);
     prismaMock.withdrawal.findUnique.mockResolvedValue(null);
-    prismaMock.withdrawal.create.mockResolvedValue({ id: 'wd-1', status: 'REQUESTED' } as any);
-    prismaMock.transaction.create.mockResolvedValue({ id: 'burn-tx-1' } as any);
+    prismaMock.withdrawal.findFirst.mockResolvedValue(null);
+    chain.getSettlement.mockResolvedValue(settlement());
+    prismaMock.withdrawal.create.mockResolvedValue({ id: 'wd-1', status: 'LOCK_PENDING' } as any);
+    prismaMock.proposal.create.mockResolvedValue({ id: 'prop-1' } as any);
+    prismaMock.transaction.create.mockResolvedValue({ id: 'lock-tx-1' } as any);
 
     const res = await request(app)
       .post('/api/v1/withdrawals')
       .set('Authorization', AUTH_HEADER)
       .set('Idempotency-Key', 'idem-key-12345')
-      .send({ amount: '20', bankDetails: { accountNumber: '123' }, fromAddress: '0xfrom', referenceId: 'VG-REF-1' });
+      .send({ amount: '100', bankDetails: { accountNumber: '123' }, fromAddress: ADDR.partnerA, referenceId: 'VG-REF-1' });
 
     expect(res.status).toBe(202);
     expect(res.body.data.withdrawalId).toBe('wd-1');
-    expect(res.body.data.status).toBe('REQUESTED');
+    expect(res.body.data.status).toBe('LOCK_PENDING');
+    expect(transactionQueue.add).toHaveBeenCalledWith('process-lock', expect.objectContaining({ referenceId: 'VG-REF-1' }));
   });
 });
 
-describe('POST /api/v1/withdrawals/:id/approve', () => {
-  it('confirms payout on a REQUESTED withdrawal and queues the burn (no auth required, per route config)', async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({
-      id: 'wd-1',
-      status: 'REQUESTED',
-      Transactions: [{ id: 'burn-tx-1', type: 'BURN', status: 'PENDING', amount: '20', referenceId: 'VG-REF-1' }],
-    } as any);
-
+describe('removed endpoints', () => {
+  it('has no direct withdrawal approval: payouts are verified by on-chain DAO vote only', async () => {
     const res = await request(app).post('/api/v1/withdrawals/wd-1/approve');
-
-    expect(res.status).toBe(200);
-    expect(res.body.data.status).toBe('BURN_PENDING');
-    expect(transactionQueue.add).toHaveBeenCalledWith('process-burn', {
-      transactionId: 'burn-tx-1',
-      amount: '20',
-      referenceId: 'VG-REF-1',
-    });
+    expect(res.status).toBe(404);
   });
 
-  it('returns 409 when the withdrawal is not in REQUESTED status', async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue({ id: 'wd-1', status: 'SETTLED', Transactions: [] } as any);
-
-    const res = await request(app).post('/api/v1/withdrawals/wd-1/approve');
-    expect(res.status).toBe(409);
-  });
-
-  it('returns 404 when the withdrawal does not exist', async () => {
-    prismaMock.withdrawal.findUnique.mockResolvedValue(null);
-
-    const res = await request(app).post('/api/v1/withdrawals/missing-wd/approve');
+  it('has no v2 /proposals execute endpoint', async () => {
+    mockAuthenticatedClient({ permissions: ['MINT'] });
+    const res = await request(app).post('/api/v1/proposals/p1/execute').set('Authorization', AUTH_HEADER);
     expect(res.status).toBe(404);
   });
 });

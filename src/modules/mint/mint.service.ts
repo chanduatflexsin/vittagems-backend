@@ -1,9 +1,11 @@
 import { PrismaClient } from '@prisma/client';
-import { ValidationError, NotFoundError } from '../../utils/errors';
+import { ValidationError, NotFoundError, ConflictError } from '../../utils/errors';
 import { transactionQueue } from '../../workers/transaction.worker';
 import { env } from '../../config/env';
 import { DaoService } from '../dao/dao.service';
 import { WalletService } from '../wallets/wallet.service';
+import { DocumentService } from '../documents/document.service';
+import { blockchainService } from '../../blockchain/BlockchainService';
 
 const prisma = new PrismaClient();
 
@@ -17,124 +19,115 @@ interface MintRequest {
 }
 
 export class MintService {
+  /**
+   * POST /mint: queue VittaGemsSettlement.submitDepositProposal for a recorded deposit.
+   * The settlement enters PENDING_MINT_APPROVAL on-chain; tokens are minted by the
+   * contract only when daoQuorum DAO members approve (see DaoService.castVote).
+   */
   static async processMintRequest(data: MintRequest) {
-    const { clientId, idempotencyKey, amount, referenceId, toAddress, corridor } = data;
+    const { clientId, idempotencyKey, referenceId, toAddress, corridor } = data;
 
-    // 0. The destination must be an approved wallet - value is never minted to
-    //    an address the DAO has not whitelisted.
-    await WalletService.assertActive(toAddress, 'destination');
-
-    // 1. Verify the underlying deposit/payment
-    const deposit = await prisma.deposit.findUnique({
-      where: { referenceId },
-    });
-
-    if (!deposit) {
+    const deposit = await prisma.deposit.findUnique({ where: { referenceId } });
+    if (!deposit || deposit.clientId !== clientId) {
       throw new NotFoundError(`Deposit reference ${referenceId} not found`);
     }
-
-    // With DAO verification, a mint may be requested before the vote: it is recorded
-    // but held back, and released to the chain only once the deposit is approved.
-    const awaitingDao = env.DAO_VERIFICATION_ENABLED && deposit.status === 'PENDING_VERIFICATION';
-
-    if (deposit.status === 'REJECTED') {
-      throw new ValidationError(`Cannot mint: deposit ${referenceId} was rejected during DAO verification`);
+    if (deposit.status !== 'PENDING_VERIFICATION') {
+      throw new ConflictError(`Cannot submit for minting: deposit is ${deposit.status}`);
+    }
+    if (!deposit.bankReference) {
+      throw new ValidationError('The deposit has no bank reference (UTR)');
     }
 
-    if (!awaitingDao && deposit.status !== 'VERIFIED') {
-      throw new ValidationError(`Cannot mint: Deposit status is ${deposit.status}`);
+    // A previous attempt may have reached the chain even though it was recorded as failed
+    // (RPC timeout). Never submit the same reference twice: adopt the existing proposal instead.
+    const earlier = await DaoService.latestForDeposit(deposit.id);
+    if (earlier && (await blockchainService.getDepositProposal(deposit.referenceId)).exists) {
+      await DaoService.recoverSubmission(earlier.id).catch(() => false);
+      throw new ConflictError(`Deposit ${referenceId} is already on-chain; its DAO proposal has been restored. Refresh to see it.`);
     }
 
-    // 2. Prevent double minting for the same deposit
-    const existingMint = await prisma.transaction.findFirst({
-      where: {
-        depositId: deposit.id,
-        type: 'MINT',
-        status: { in: ['AWAITING_APPROVAL', 'PENDING', 'SUBMITTED', 'CONFIRMED'] },
-      },
+    // The partner must be whitelisted here AND approved + KYC-verified on-chain.
+    await WalletService.assertEligible(toAddress, 'destination');
+
+    // Real off-chain evidence: the SHA-256 of the uploaded proof is the on-chain proofHash.
+    const docs = await DocumentService.listForDeposit(deposit.id);
+    const proofHash = DocumentService.computeProofHash(docs, 'bank proof');
+
+    const existing = await prisma.transaction.findFirst({
+      where: { depositId: deposit.id, type: 'MINT', status: { in: ['PENDING', 'SUBMITTED', 'AWAITING_APPROVAL', 'CONFIRMED'] } },
+    });
+    if (existing) {
+      throw new ConflictError(`A mint is already in progress for deposit ${referenceId}`);
+    }
+
+    await prisma.deposit.update({ where: { id: deposit.id }, data: { proofHash } });
+
+    const proposal = await DaoService.createDepositProposal({
+      clientId,
+      depositId: deposit.id,
+      referenceId: deposit.referenceId,
+      amount: deposit.amount,
+      partnerAddress: toAddress,
+      bankReference: deposit.bankReference,
+      proofHash,
     });
 
-    if (existingMint) {
-      throw new ValidationError(`A mint transaction already exists for deposit ${referenceId}`);
-    }
-
-    if (awaitingDao) {
-      const proposal = await DaoService.latestForDeposit(deposit.id);
-      const pending = await prisma.transaction.create({
-        data: {
-          clientId,
-          type: 'MINT',
-          idempotencyKey,
-          depositId: deposit.id,
-          amount: deposit.amount,
-          toAddress,
-          corridor: corridor || null,
-          referenceId: deposit.referenceId,
-          proposalId: proposal?.id,
-          status: 'AWAITING_APPROVAL',
-        },
-      });
-      return {
-        transactionId: pending.id,
-        status: pending.status,
-        verification: DaoService.verificationSummary(proposal),
-        message: 'Mint request recorded. It will execute on-chain once the DAO approves the deposit.',
-      };
-    }
-
-    // Link an already-approved proposal so the worker can record its execution.
-    const approvedProposal = env.DAO_VERIFICATION_ENABLED ? await DaoService.latestForDeposit(deposit.id) : null;
-
-    // 3. Create the Transaction Record
     const transaction = await prisma.transaction.create({
       data: {
         clientId,
         type: 'MINT',
         idempotencyKey,
         depositId: deposit.id,
-        amount: deposit.amount, // strict tie to verified deposit amount
+        amount: deposit.amount, // strictly the recorded deposit amount
         toAddress,
+        corridor: corridor || null,
+        referenceId: deposit.referenceId,
+        proposalId: proposal.id,
         status: 'PENDING',
-        ...(approvedProposal ? { proposalId: approvedProposal.id } : {}),
       },
     });
 
-    // 4. Enqueue the blockchain job. The on-chain settlement is keyed by the
-    //    deposit's referenceId, so the fiat deposit and the chain record stay linked.
     await transactionQueue.add('process-mint', {
       transactionId: transaction.id,
+      proposalId: proposal.id,
       toAddress,
       amount: deposit.amount.toString(),
       referenceId: deposit.referenceId,
-      corridor: corridor || undefined,
+      bankReference: deposit.bankReference,
+      proofHash,
+      corridor: corridor || env.DEFAULT_CORRIDOR,
     });
 
     return {
       transactionId: transaction.id,
+      proposalId: proposal.id,
       status: transaction.status,
-      message: 'Mint transaction accepted and queued for blockchain processing',
+      proofHash,
+      verification: DaoService.verificationSummary(proposal),
+      message:
+        'Deposit queued for on-chain submission. Tokens are minted only after the DAO approves the proposal on-chain.',
     };
   }
 
   static async getMintStatus(transactionId: string, clientId: string) {
-    const tx = await prisma.transaction.findUnique({
-      where: { id: transactionId },
-    });
+    const tx = await prisma.transaction.findUnique({ where: { id: transactionId } });
 
     if (!tx || tx.clientId !== clientId) {
       throw new NotFoundError('Mint transaction not found');
     }
 
-    const base = {
+    const proposal = tx.proposalId
+      ? await prisma.proposal.findUnique({ where: { id: tx.proposalId } })
+      : tx.depositId
+        ? await DaoService.latestForDeposit(tx.depositId)
+        : null;
+
+    return {
       transactionId: tx.id,
       status: tx.status,
       blockchainTxHash: tx.blockchainTxHash,
       failureReason: tx.failureReason,
+      verification: DaoService.verificationSummary(proposal),
     };
-
-    if (!env.DAO_VERIFICATION_ENABLED || !tx.depositId) return base;
-
-    const proposal = await DaoService.latestForDeposit(tx.depositId);
-    return { ...base, verification: DaoService.verificationSummary(proposal) };
   }
 }

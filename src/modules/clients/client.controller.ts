@@ -22,4 +22,12 @@ export class ClientController {
       next(error);
     }
   }
+
+  static async overview(req: Request, res: Response, next: NextFunction) {
+    try {
+      sendSuccess(res, await ClientService.overview((req as any).client.id));
+    } catch (error) {
+      next(error);
+    }
+  }
 }

@@ -5,13 +5,15 @@ import { TransferController } from './modules/transfers/transfer.controller';
 import { WithdrawalController } from './modules/withdrawals/withdrawal.controller';
 import { ClientController } from './modules/clients/client.controller';
 import { DepositController } from './modules/deposits/deposit.controller';
-import { ProposalController } from './modules/proposals/proposal.controller';
 import { DaoController, authenticateDaoMember } from './modules/dao/dao.controller';
 import { WalletController, DocumentController } from './modules/wallets/wallet.controller';
 import { authenticateApiKey, requirePermissions, requireBlockchainAccess } from './middleware/authMiddleware';
 import { authenticateKycAdmin } from './middleware/kycAdminAuth';
 import { KycController } from './modules/kyc/kyc.controller';
 import { requireIdempotency } from './middleware/idempotency';
+import { requireRole } from './middleware/session';
+import { AuthController } from './modules/auth/auth.controller';
+import { AdminController } from './modules/admin/admin.controller';
 
 const router = Router();
 
@@ -20,7 +22,7 @@ const router = Router();
 const rawUpload = raw({ type: () => true, limit: `${env.PROOF_MAX_MB}mb` });
 
 // ==========================================
-// ADMIN / CLIENT SETUP ROUTES (Mocked as public for ease of testing)
+// ADMIN / CLIENT SETUP ROUTES
 // ==========================================
 
 /**
@@ -53,6 +55,108 @@ const rawUpload = raw({ type: () => true, limit: `${env.PROOF_MAX_MB}mb` });
  *         $ref: '#/components/responses/ValidationError'
  */
 router.post('/clients/register', ClientController.registerClient);
+
+// ==========================================
+// WALLET SIGN-IN (MetaMask) AND CLIENT ONBOARDING
+// ==========================================
+
+/**
+ * @openapi
+ * /auth/nonce:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Get the one-time message a wallet signs to sign in
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [address]
+ *             properties:
+ *               address: { type: string }
+ *     responses:
+ *       200: { description: The message to sign with personal_sign }
+ */
+router.post('/auth/nonce', AuthController.nonce);
+
+/**
+ * @openapi
+ * /auth/login:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Sign in with a wallet signature
+ *     description: >
+ *       ADMIN requires DEFAULT_ADMIN_ROLE on the settlement contract; DAO requires a registered member
+ *       whose wallet holds DAO_MEMBER on-chain; CLIENT requires a wallet the DAO has whitelisted (ACTIVE).
+ *       Returns a bearer token usable on the matching endpoints.
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [address, signature, role]
+ *             properties:
+ *               address: { type: string }
+ *               signature: { type: string }
+ *               role: { type: string, enum: [ADMIN, DAO, CLIENT] }
+ *     responses:
+ *       200: { description: Session token }
+ *       403: { description: The wallet does not qualify for that role }
+ */
+router.post('/auth/login', AuthController.login);
+
+/**
+ * @openapi
+ * /onboarding/register:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Register a company and its settlement wallet
+ *     description: >
+ *       The wallet signs the message from /auth/nonce to prove ownership. It starts PENDING; a DAO
+ *       member whitelists it (registerPartner + setIdentity on-chain) before it can sign in.
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name, address, signature]
+ *             properties:
+ *               name: { type: string }
+ *               address: { type: string }
+ *               signature: { type: string }
+ *     responses:
+ *       201: { description: Onboarding status }
+ */
+router.post('/onboarding/register', AuthController.onboardingRegister);
+
+/**
+ * @openapi
+ * /onboarding/status/{address}:
+ *   get:
+ *     tags: [Auth]
+ *     summary: Onboarding status of a wallet (NOT_REGISTERED, PENDING, ACTIVE, REJECTED, REVOKED)
+ *     security: []
+ *     parameters:
+ *       - { name: address, in: path, required: true, schema: { type: string } }
+ *     responses:
+ *       200: { description: Status, with the on-chain registration and KYC transactions once ACTIVE }
+ */
+router.get('/onboarding/status/:address', AuthController.onboardingStatus);
+
+// ==========================================
+// ADMIN (wallet session with DEFAULT_ADMIN_ROLE)
+// ==========================================
+
+router.get('/admin/system', requireRole('ADMIN'), AdminController.system);
+router.get('/admin/dao-members', requireRole('ADMIN'), AdminController.listDaoMembers);
+router.post('/admin/dao-members', requireRole('ADMIN'), AdminController.addDaoMember);
+router.delete('/admin/dao-members/:id', requireRole('ADMIN'), AdminController.removeDaoMember);
 
 // ==========================================
 // ADMIN PARTNER KYC ROUTES
@@ -141,6 +245,8 @@ router.delete('/admin/partners/:address/kyc', authenticateKycAdmin, KycControlle
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  */
+router.get('/client/overview', authenticateApiKey, ClientController.overview);
+
 router.get(
   '/client',
   authenticateApiKey,
@@ -148,7 +254,7 @@ router.get(
 );
 
 // ==========================================
-// DEPOSIT ROUTES (Mocking webhook from bank)
+// DEPOSIT ROUTES
 // ==========================================
 
 /**
@@ -156,10 +262,12 @@ router.get(
  * /deposits:
  *   post:
  *     tags: [Deposits]
- *     summary: Register a (mock-verified) fiat deposit
+ *     summary: Record an incoming fiat deposit (real bank reference)
  *     description: >
- *       Simulates a bank/payment-gateway webhook confirming fiat receipt. The deposit is
- *       created already VERIFIED and its `referenceId` becomes the on-chain settlement key.
+ *       Records the deposit with its bank reference (UTR). Nothing is minted. Upload the bank
+ *       proof with `POST /deposits/{id}/documents` (its SHA-256 becomes the on-chain `proofHash`),
+ *       then call `POST /mint`, which submits `VittaGemsSettlement.submitDepositProposal`. The
+ *       `referenceId` is the on-chain settlement key.
  *     requestBody:
  *       required: true
  *       content:
@@ -168,7 +276,7 @@ router.get(
  *             $ref: '#/components/schemas/DepositRequest'
  *     responses:
  *       201:
- *         description: Deposit verified and ready for minting
+ *         description: Deposit recorded (PENDING_VERIFICATION)
  *         content:
  *           application/json:
  *             schema:
@@ -180,7 +288,7 @@ router.get(
  *                   properties:
  *                     depositId: { type: string }
  *                     referenceId: { type: string }
- *                     status: { type: string, example: VERIFIED }
+ *                     status: { type: string, example: PENDING_VERIFICATION }
  *                     message: { type: string }
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
@@ -191,7 +299,7 @@ router.post(
   '/deposits',
   authenticateApiKey,
   // requirePermissions(['DEPOSIT_WRITE']),
-  DepositController.registerDepositMock
+  DepositController.registerDeposit
 );
 
 // ==========================================
@@ -375,8 +483,10 @@ router.get(
  *     summary: Request a withdrawal (redeem a settlement to fiat)
  *     description: >
  *       Requires the `WITHDRAW` scope, an active blockchain account, and an `Idempotency-Key`
- *       header. Creates a REQUESTED withdrawal plus a PENDING burn. The on-chain burn only
- *       runs after payout confirmation (POST /withdrawals/{id}/approve).
+ *       header. The partner must be whitelisted, approved and KYC-verified on-chain and own the
+ *       settlement. Queues `VittaGemsSettlement.requestWithdrawal`, which locks the settlement
+ *       on-chain (ON_HOLD). Then submit the payout proof (`/payout-proof`); DAO members vote
+ *       on-chain: quorum approval burns it (SETTLED), quorum rejection or expiry releases it (RELEASED).
  *     parameters:
  *       - $ref: '#/components/parameters/IdempotencyKey'
  *     requestBody:
@@ -533,140 +643,6 @@ router.post(
   WithdrawalController.requestExtension
 );
 
-/**
- * @openapi
- * /withdrawals/{id}/approve:
- *   post:
- *     tags: [Withdrawals]
- *     summary: Confirm fiat payout sent and close the settlement on-chain
- *     description: >
- *       Admin action (public here for testing). Call ONLY after the off-chain fiat payout has
- *       actually been sent. Queues the burn, which walks the settlement
- *       MINTED → transfer → reconcile → burn → CLOSED and marks the withdrawal SETTLED.
- *     security: []
- *     parameters:
- *       - name: id
- *         in: path
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: Payout confirmed; settlement closure initiated
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 success: { type: boolean, example: true }
- *                 data:
- *                   type: object
- *                   properties:
- *                     withdrawalId: { type: string }
- *                     status: { type: string, example: BURN_PENDING }
- *                     message: { type: string }
- *       404:
- *         $ref: '#/components/responses/NotFound'
- *       409:
- *         $ref: '#/components/responses/Conflict'
- */
-router.post(
-  '/withdrawals/:id/approve',
-  // requireAdminAuth,
-  WithdrawalController.approveWithdrawal
-);
-
-// ==========================================
-// DAO PROPOSAL ROUTES (v2 settlement only)
-// ==========================================
-
-/**
- * @openapi
- * /proposals:
- *   get:
- *     tags: [Proposals]
- *     summary: List DAO proposals for the authenticated client
- *     description: >
- *       Only available when the deployment runs the v2 (DAO-gated) settlement contracts.
- *       Voting happens on-chain: DAO members sign their own votes, so there is no vote
- *       endpoint here.
- *     parameters:
- *       - name: state
- *         in: query
- *         schema: { type: string, enum: [PENDING, APPROVED, REJECTED, EXECUTED, EXPIRED] }
- *     responses:
- *       200:
- *         description: Proposals
- *       400:
- *         $ref: '#/components/responses/ValidationError'
- *       401:
- *         $ref: '#/components/responses/Unauthorized'
- */
-router.get(
-  '/proposals',
-  authenticateApiKey,
-  requirePermissions(['TRANSACTION_READ']),
-  ProposalController.listProposals
-);
-
-/**
- * @openapi
- * /proposals/{id}:
- *   get:
- *     tags: [Proposals]
- *     summary: Get a DAO proposal, refreshed from the chain
- *     description: Returns current vote tallies, quorum requirement and on-chain state.
- *     parameters:
- *       - name: id
- *         in: path
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: Proposal state
- *       401:
- *         $ref: '#/components/responses/Unauthorized'
- *       404:
- *         $ref: '#/components/responses/NotFound'
- */
-router.get(
-  '/proposals/:id',
-  authenticateApiKey,
-  requirePermissions(['TRANSACTION_READ']),
-  ProposalController.getProposal
-);
-
-/**
- * @openapi
- * /proposals/{id}/execute:
- *   post:
- *     tags: [Proposals]
- *     summary: Execute an APPROVED proposal on-chain
- *     description: >
- *       Mints, burns or moves value for a proposal the DAO has already approved.
- *       Rejected if the proposal is still PENDING, was REJECTED, has EXPIRED, or was
- *       already executed.
- *     parameters:
- *       - name: id
- *         in: path
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: Executed
- *       400:
- *         $ref: '#/components/responses/ValidationError'
- *       401:
- *         $ref: '#/components/responses/Unauthorized'
- *       404:
- *         $ref: '#/components/responses/NotFound'
- */
-router.post(
-  '/proposals/:id/execute',
-  authenticateApiKey,
-  requirePermissions(['MINT']),
-  ProposalController.executeProposal
-);
-
 // ==========================================
 // WALLET WHITELIST (client side)
 // ==========================================
@@ -820,7 +796,9 @@ router.get('/dao/config', DaoController.config);
  *     tags: [DAO]
  *     summary: Register a DAO member (bootstrap)
  *     description: >
- *       Public for the demo; in production this must be an admin-only action.
+ *       Binds the member to its own DAO_MEMBER wallet. The wallet must hold DAO_MEMBER on the
+ *       settlement contract and its signing key must be configured (DAO_MEMBER_KEYS / custody
+ *       signer). Public for bootstrap; in production this must be an admin-only action.
  *       Returns the member token once - send it as the X-DAO-Token header.
  *     security: []
  *     requestBody:
@@ -829,14 +807,14 @@ router.get('/dao/config', DaoController.config);
  *         application/json:
  *           schema:
  *             type: object
- *             required: [name]
+ *             required: [name, walletAddress]
  *             properties:
  *               name: { type: string, example: 'Priya (Compliance)' }
+ *               walletAddress: { type: string, example: '0x...' }
  *     responses:
  *       201:
  *         description: Member created with a one-time token
  */
-router.post('/dao/members', DaoController.registerMember);
 
 /**
  * @openapi
@@ -923,11 +901,12 @@ router.get('/dao/proposals/:id', authenticateDaoMember, DaoController.getProposa
  *     tags: [DAO]
  *     summary: Vote to approve or reject
  *     description: >
- *       One vote per member. DAO_QUORUM approvals verify a deposit (releasing its mint) or a
- *       withdrawal payout (burning the locked funds). DAO_QUORUM rejections - or fewer, once
- *       approval is no longer possible - reject it: a deposit mints nothing, a withdrawal's
- *       funds are released back. A rejection requires a comment. Withdrawals can only be voted on after
- *       the client submits the payout reference.
+ *       Submits a real transaction from the member's own DAO_MEMBER wallet:
+ *       `voteOnDeposit` or `voteOnWithdrawal(referenceId, approve, comment)`. One vote per member.
+ *       When on-chain `daoQuorum` approvals are reached the contract mints a deposit
+ *       (`MintCompleted`) or lifts the hold and burns a withdrawal (`BurnCompleted`); when rejections
+ *       reach quorum a deposit mints nothing and a withdrawal is released back. A rejection requires a
+ *       comment. Withdrawals can only be voted on after the payout proof is on-chain.
  *     security: []
  *     parameters:
  *       - $ref: '#/components/parameters/DaoToken'
@@ -954,6 +933,33 @@ router.get('/dao/proposals/:id', authenticateDaoMember, DaoController.getProposa
  *         $ref: '#/components/responses/Conflict'
  */
 router.post('/dao/proposals/:id/votes', authenticateDaoMember, DaoController.vote);
+
+/**
+ * @openapi
+ * /dao/proposals/{id}/votes/confirm:
+ *   post:
+ *     tags: [DAO]
+ *     summary: Record a vote the member sent from their own wallet
+ *     description: >
+ *       The member calls `voteOnDeposit` / `voteOnWithdrawal` directly (MetaMask), then posts the mined
+ *       `txHash`. The API verifies the receipt is that member's vote on this proposal, records it and
+ *       syncs the outcome (mint / burn / release) from the chain.
+ *     security: []
+ *     parameters:
+ *       - { name: id, in: path, required: true, schema: { type: string } }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [txHash]
+ *             properties:
+ *               txHash: { type: string }
+ *     responses:
+ *       200: { description: Updated proposal }
+ */
+router.post('/dao/proposals/:id/votes/confirm', authenticateDaoMember, DaoController.confirmVote);
 
 /**
  * @openapi
@@ -1009,7 +1015,10 @@ router.get('/dao/wallets', authenticateDaoMember, WalletController.listForDao);
  *   post:
  *     tags: [DAO]
  *     summary: Whitelist a wallet
- *     description: Makes the wallet ACTIVE so settlement value may be minted to it. It is registered on-chain as a partner the first time it is used.
+ *     description: >
+ *       Executes `VittaGemsSettlement.registerPartner` (TREASURY_ADMIN) and
+ *       `KYCComplianceRegistry.setIdentity` (CLAIM_ISSUER_ROLE) with the hash of the real off-chain
+ *       KYC evidence, then marks the wallet ACTIVE. Fails (wallet stays PENDING) if either transaction fails.
  *     security: []
  *     parameters:
  *       - $ref: '#/components/parameters/DaoToken'
@@ -1017,6 +1026,16 @@ router.get('/dao/wallets', authenticateDaoMember, WalletController.listForDao);
  *         in: path
  *         required: true
  *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [claimsHash, validUntil]
+ *             properties:
+ *               claimsHash: { type: string, description: '0x 32-byte hash of the off-chain KYC evidence' }
+ *               validUntil: { type: string, description: 'Attestation expiry: unix seconds or ISO date' }
  *     responses:
  *       200:
  *         description: Wallet is ACTIVE

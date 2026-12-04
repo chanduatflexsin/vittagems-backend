@@ -32,6 +32,13 @@ export const ALLOWED_TYPES: Record<string, string> = {
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
 };
 
+/** Browsers report an empty or generic type for some files (.csv, .heic, .docx): fall back to the extension. */
+export const mimeFromFilename = (name: string) => {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const ext2mime: Record<string, string> = { jpeg: 'image/jpeg', ...Object.fromEntries(Object.entries(ALLOWED_TYPES).map(([m, e]) => [e, m])) };
+  return ext2mime[ext];
+};
+
 const VIEWABLE = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain', 'text/csv']);
 
 export class DocumentService {
@@ -48,13 +55,18 @@ export class DocumentService {
   static async save(args: {
     clientId: string;
     proposalId?: string | null;
+    depositId?: string | null;
+    withdrawalId?: string | null;
     kind: 'DEPOSIT_PROOF' | 'PAYOUT_PROOF';
     filename: string;
     mimeType: string;
     body: Buffer;
     uploadedBy: string;
   }) {
-    const mimeType = (args.mimeType || '').split(';')[0].trim().toLowerCase();
+    let mimeType = (args.mimeType || '').split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_TYPES[mimeType] && (!mimeType || mimeType === 'application/octet-stream' || mimeType === 'binary/octet-stream')) {
+      mimeType = mimeFromFilename(args.filename || '') || mimeType;
+    }
     if (!ALLOWED_TYPES[mimeType]) {
       throw new ValidationError(
         `Unsupported file type "${mimeType || 'unknown'}". Allowed: images (png, jpg, gif, webp, heic), PDF, text/CSV, Word and Excel documents.`,
@@ -77,6 +89,8 @@ export class DocumentService {
       data: {
         clientId: args.clientId,
         proposalId: args.proposalId ?? null,
+        depositId: args.depositId ?? null,
+        withdrawalId: args.withdrawalId ?? null,
         kind: args.kind,
         filename,
         mimeType,
@@ -86,7 +100,7 @@ export class DocumentService {
         uploadedBy: args.uploadedBy,
       },
     });
-    logger.info(`Proof document ${doc.id} (${filename}, ${args.body.length} bytes) stored for proposal ${args.proposalId}`);
+    logger.info(`Proof document ${doc.id} (${filename}, ${args.body.length} bytes) stored for ${args.depositId ? `deposit ${args.depositId}` : `withdrawal ${args.withdrawalId}`}`);
     return this.serialize(doc);
   }
 
@@ -106,9 +120,26 @@ export class DocumentService {
     };
   }
 
-  static async listForProposal(proposalId: string) {
-    const rows = await prisma.proofDocument.findMany({ where: { proposalId }, orderBy: { createdAt: 'asc' } });
-    return rows.map(this.serialize);
+  static async listForDeposit(depositId: string) {
+    return prisma.proofDocument.findMany({ where: { depositId, kind: 'DEPOSIT_PROOF' }, orderBy: { createdAt: 'asc' } });
+  }
+
+  static async listForWithdrawal(withdrawalId: string) {
+    return prisma.proofDocument.findMany({ where: { withdrawalId, kind: 'PAYOUT_PROOF' }, orderBy: { createdAt: 'asc' } });
+  }
+
+  /**
+   * The bytes32 proof hash written on-chain: the SHA-256 of the evidence. One document ->
+   * its own SHA-256; several -> SHA-256 over their sorted SHA-256 digests (order independent).
+   * Throws if there is no evidence at all: a proof hash is never invented.
+   */
+  static computeProofHash(docs: { sha256: string }[], what: string): string {
+    if (!docs.length) {
+      throw new ValidationError(`Upload at least one ${what} document before submitting: its SHA-256 is the on-chain proof hash.`);
+    }
+    if (docs.length === 1) return '0x' + docs[0].sha256;
+    const digest = crypto.createHash('sha256').update(docs.map((d) => d.sha256).sort().join('')).digest('hex');
+    return '0x' + digest;
   }
 
   /** Read a document back. `clientId` restricts a client to its own uploads; DAO members pass none. */

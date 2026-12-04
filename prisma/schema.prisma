@@ -8,21 +8,21 @@ datasource db {
 }
 
 model Client {
-  id                String             @id @default(uuid())
-  name              String
-  isActive          Boolean            @default(true)
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
-  ApiKeys           ApiKey[]
+  id                 String              @id @default(uuid())
+  name               String
+  isActive           Boolean             @default(true)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  ApiKeys            ApiKey[]
   BlockchainAccounts BlockchainAccount[]
-  Transactions      Transaction[]
-  Deposits          Deposit[]
-  Withdrawals       Withdrawal[]
-  WebhookDeliveries WebhookDelivery[]
-  AuditLogs         AuditLog[]
-  Proposals         Proposal[]
-  Wallets           WhitelistedWallet[]
-  Documents         ProofDocument[]
+  Transactions       Transaction[]
+  Deposits           Deposit[]
+  Withdrawals        Withdrawal[]
+  WebhookDeliveries  WebhookDelivery[]
+  AuditLogs          AuditLog[]
+  Proposals          Proposal[]
+  Wallets            WhitelistedWallet[]
+  Documents          ProofDocument[]
 }
 
 model ApiKey {
@@ -43,7 +43,7 @@ model Permission {
   id        String   @id @default(uuid())
   apiKeyId  String
   apiKey    ApiKey   @relation(fields: [apiKeyId], references: [id])
-  scope     String   // e.g., MINT, TRANSFER, WITHDRAW
+  scope     String // e.g., MINT, TRANSFER, WITHDRAW
   createdAt DateTime @default(now())
 }
 
@@ -58,57 +58,70 @@ model BlockchainAccount {
 }
 
 model Deposit {
-  id            String   @id @default(uuid())
+  id            String          @id @default(uuid())
   clientId      String
-  client        Client   @relation(fields: [clientId], references: [id])
-  referenceId   String   @unique
-  amount        Decimal  @db.Decimal(20, 8)
-  currency      String   @default("USD")
-  status        String   // PENDING_VERIFICATION, VERIFIED, REJECTED
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  client        Client          @relation(fields: [clientId], references: [id])
+  referenceId   String          @unique
+  amount        Decimal         @db.Decimal(20, 8)
+  currency      String          @default("USD")
+  // Real bank reference (UTR) of the incoming fiat transfer and the SHA-256 of its proof
+  // documents (bytes32 hex); both are written on-chain by submitDepositProposal.
+  bankReference String?
+  proofHash     String?
+  // PENDING_VERIFICATION (awaiting proof + POST /mint), PENDING_MINT_APPROVAL (DAO voting on-chain),
+  // MINTED (quorum approved, minted on-chain), REJECTED, EXPIRED
+  status        String
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
   Transactions  Transaction[]
   Proposals     Proposal[]
+  Documents     ProofDocument[]
 }
 
 model Withdrawal {
-  id            String   @id @default(uuid())
-  clientId      String
-  client        Client   @relation(fields: [clientId], references: [id])
-  idempotencyKey String  @unique
-  amount        Decimal  @db.Decimal(20, 8)
-  bankDetails   Json
-  // REQUESTED, BURN_PENDING, SETTLED (direct flow)
-  // LOCK_PENDING, LOCKED, PAYOUT_SUBMITTED, BURN_PENDING, SETTLED, RELEASE_PENDING, RELEASED, FAILED (DAO flow)
-  status        String
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  Transactions  Transaction[]
-  Proposals     Proposal[]
+  id              String          @id @default(uuid())
+  clientId        String
+  client          Client          @relation(fields: [clientId], references: [id])
+  idempotencyKey  String          @unique
+  amount          Decimal         @db.Decimal(20, 8)
+  bankDetails     Json
+  referenceId     String? // on-chain settlement being withdrawn
+  fromAddress     String?
+  payoutReference String? // payout UTR, written on-chain by submitWithdrawalPayoutProof
+  payoutProofHash String? // SHA-256 of the payout proof documents (bytes32 hex)
+  // LOCK_PENDING (requestWithdrawal queued), LOCKED (on-chain ON_HOLD), PAYOUT_SUBMITTED (proof on-chain),
+  // SETTLED (DAO approved -> burned, CLOSED), RELEASED (DAO rejected or window expired), FAILED
+  status          String
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  Transactions    Transaction[]
+  Proposals       Proposal[]
+  Documents       ProofDocument[]
 }
 
 model Transaction {
-  id               String   @id @default(uuid())
+  id               String      @id @default(uuid())
   clientId         String
-  client           Client   @relation(fields: [clientId], references: [id])
-  type             String   // MINT, TRANSFER, BURN
-  referenceId      String?  // On-chain settlement reference (key into VittaGemsSettlement)
-  proposalId       String?  // v2: DAO proposal backing this transaction
-  proposal         Proposal? @relation(fields: [proposalId], references: [id])
-  corridor         String?  // held for mints deferred until DAO approval
-  idempotencyKey   String?  @unique
+  client           Client      @relation(fields: [clientId], references: [id])
+  type             String // MINT (deposit proposal -> mint), TRANSFER, BURN, LOCK (requestWithdrawal)
+  referenceId      String? // On-chain settlement reference (key into VittaGemsSettlement)
+  proposalId       String? // v2: DAO proposal backing this transaction
+  proposal         Proposal?   @relation(fields: [proposalId], references: [id])
+  corridor         String? // held for mints deferred until DAO approval
+  idempotencyKey   String?     @unique
   depositId        String?
-  deposit          Deposit? @relation(fields: [depositId], references: [id])
+  deposit          Deposit?    @relation(fields: [depositId], references: [id])
   withdrawalId     String?
   withdrawal       Withdrawal? @relation(fields: [withdrawalId], references: [id])
-  amount           Decimal  @db.Decimal(20, 8)
+  amount           Decimal     @db.Decimal(20, 8)
   fromAddress      String?
   toAddress        String?
-  status           String   // PENDING, SUBMITTED, CONFIRMED, FAILED
-  blockchainTxHash String?  @unique
+  // PENDING, SUBMITTED, AWAITING_APPROVAL (on-chain, waiting for the DAO vote), CONFIRMED, FAILED
+  status           String
+  blockchainTxHash String?     @unique
   failureReason    String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
 }
 
 model WebhookDelivery {
@@ -117,7 +130,7 @@ model WebhookDelivery {
   client    Client   @relation(fields: [clientId], references: [id])
   event     String
   payload   Json
-  status    String   // PENDING, DELIVERED, FAILED
+  status    String // PENDING, DELIVERED, FAILED
   attempts  Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -132,43 +145,45 @@ model AuditLog {
   createdAt DateTime @default(now())
 }
 
-/// A DAO verification request. Two sources share this model:
-///   OFFCHAIN - votes are cast by DaoMembers through this API (works on the v1 contract)
-///   ONCHAIN  - mirrors a v2 DAOGovernor proposal; `onChainId` is the governor's id
+/// Database mirror of an on-chain DAO proposal (VittaGemsSettlement deposit or withdrawal
+/// proposal, keyed by `referenceId`). The chain is the source of truth; this row is a
+/// cache kept in sync from receipts, events and the sweeper.
 model Proposal {
-  id                String    @id @default(uuid())
-  mode              String    @default("OFFCHAIN")
-  onChainId         String?   @unique
-  clientId          String
-  client            Client    @relation(fields: [clientId], references: [id])
-  type              String    // DEPOSIT, WITHDRAWAL, INTERNAL_TRANSFER
-  state             String    // PENDING, APPROVED, REJECTED, EXPIRED, EXECUTED
-  amount            Decimal   @db.Decimal(20, 8)
-  providerAddress   String
-  toAddress         String?
-  referenceId       String?
-  depositId         String?
-  deposit           Deposit?    @relation(fields: [depositId], references: [id])
-  withdrawalId      String?
-  withdrawal        Withdrawal? @relation(fields: [withdrawalId], references: [id])
+  id              String      @id @default(uuid())
+  clientId        String
+  client          Client      @relation(fields: [clientId], references: [id])
+  type            String // DEPOSIT, WITHDRAWAL, INTERNAL_TRANSFER
+  // QUEUED (submission job pending), PENDING (voting open on-chain), EXECUTED (mint/burn done),
+  // REJECTED, EXPIRED, FAILED (could not be submitted)
+  state           String
+  onChainStatus   String? // last read on-chain ProposalStatus
+  amount          Decimal     @db.Decimal(20, 8)
+  providerAddress String
+  toAddress       String?
+  referenceId     String?
+  depositId       String?
+  deposit         Deposit?    @relation(fields: [depositId], references: [id])
+  withdrawalId    String?
+  withdrawal      Withdrawal? @relation(fields: [withdrawalId], references: [id])
 
   // Evidence the DAO reviews
-  proofReference    String?   // bank reference / UTR of the incoming deposit
+  proofReference    String? // bank reference / UTR of the incoming deposit
   payerName         String?
   proofNotes        String?
-  documentHash      String?
-  payoutReference   String?   // UTR of the outgoing fiat payout (withdrawals)
+  documentHash      String? // proofHash written on-chain (deposits)
+  payoutProofHash   String? // payoutProofHash written on-chain (withdrawals)
+  payoutReference   String? // UTR of the outgoing fiat payout (withdrawals)
   payoutSubmittedAt DateTime?
 
   // Voting
-  quorumRequired    Int       @default(0)
-  votesFor          Int       @default(0)
-  votesAgainst      Int       @default(0)
+  quorumRequired Int @default(0)
+  votesFor       Int @default(0)
+  votesAgainst   Int @default(0)
 
   // Time window
-  expiresAt         DateTime?
-  extensionCount    Int       @default(0)
-  bankDelayFlagged  Boolean   @default(false)
+  expiresAt        DateTime?
+  extensionCount   Int       @default(0)
+  bankDelayFlagged Boolean   @default(false)
 
   // Outcome
   resolutionMessage String?
@@ -180,22 +195,24 @@ model Proposal {
   releaseTxHash     String?
   executeTxHash     String?
 
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
-  Transactions      Transaction[]
-  Votes             ProposalVote[]
-  Events            ProposalEvent[]
-  Documents         ProofDocument[]
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  Transactions Transaction[]
+  Votes        ProposalVote[]
+  Events       ProposalEvent[]
+  Documents    ProofDocument[]
 }
 
 /// A verifier. Authenticates with its own token (never a client API key).
 model DaoMember {
-  id        String         @id @default(uuid())
-  name      String
-  tokenHash String         @unique
-  isActive  Boolean        @default(true)
-  createdAt DateTime       @default(now())
-  Votes     ProposalVote[]
+  id            String         @id @default(uuid())
+  name          String
+  // The member's own DAO_MEMBER wallet; its key (or custody signer) signs this member's votes.
+  walletAddress String?        @unique
+  tokenHash     String         @unique
+  isActive      Boolean        @default(true)
+  createdAt     DateTime       @default(now())
+  Votes         ProposalVote[]
 }
 
 model ProposalVote {
@@ -204,8 +221,9 @@ model ProposalVote {
   proposal   Proposal  @relation(fields: [proposalId], references: [id])
   memberId   String
   member     DaoMember @relation(fields: [memberId], references: [id])
-  decision   String    // APPROVE, REJECT
+  decision   String // APPROVE, REJECT
   comment    String?
+  txHash     String? // the member\'s on-chain vote transaction
   createdAt  DateTime  @default(now())
 
   @@unique([proposalId, memberId])
@@ -216,7 +234,7 @@ model ProposalEvent {
   id         String   @id @default(uuid())
   proposalId String
   proposal   Proposal @relation(fields: [proposalId], references: [id])
-  type       String   // CREATED, VOTE, APPROVED, REJECTED, EXPIRED, EXTENDED, PAYOUT_PROOF, LOCKED, RELEASED, EXECUTED, FAILED
+  type       String // CREATED, VOTE, APPROVED, REJECTED, EXPIRED, EXTENDED, PAYOUT_PROOF, LOCKED, RELEASED, EXECUTED, FAILED
   actor      String?
   message    String
   createdAt  DateTime @default(now())
@@ -226,35 +244,45 @@ model ProposalEvent {
 /// transferred to an address that is not ACTIVE here, and the on-chain partner
 /// registration only happens for wallets approved in this list.
 model WhitelistedWallet {
-  id          String    @id @default(uuid())
-  address     String    @unique   // stored lowercase
-  label       String
-  clientId    String?
-  client      Client?   @relation(fields: [clientId], references: [id])
-  status      String    @default("PENDING") // PENDING, ACTIVE, REJECTED, REVOKED
-  reason      String?
-  requestedBy String?
-  decidedBy   String?   // DAO member name
-  decidedAt   DateTime?
+  id                  String    @id @default(uuid())
+  address             String    @unique // stored lowercase
+  label               String
+  clientId            String?
+  client              Client?   @relation(fields: [clientId], references: [id])
+  status              String    @default("PENDING") // PENDING, ACTIVE, REJECTED, REVOKED
+  reason              String?
+  requestedBy         String?
+  decidedBy           String? // DAO member name
+  decidedAt           DateTime?
   onChainRegisteredAt DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  // Real KYC attestation written to KYCComplianceRegistry.setIdentity on approval.
+  kycClaimsHash       String? // hash of the off-chain KYC evidence
+  kycValidUntil       DateTime?
+  registerTxHash      String? // registerPartner
+  kycTxHash           String? // setIdentity
+  revokeTxHash        String? // revokeIdentity / removePartner
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 }
 
 /// Supporting evidence (bank statement, receipt, screenshot) for a deposit or a
 /// payout, stored on disk and shown to DAO members next to the bank reference.
 model ProofDocument {
-  id          String   @id @default(uuid())
-  proposalId  String?
-  proposal    Proposal? @relation(fields: [proposalId], references: [id])
-  clientId    String
-  client      Client   @relation(fields: [clientId], references: [id])
-  kind        String   // DEPOSIT_PROOF, PAYOUT_PROOF
-  filename    String
-  mimeType    String
-  sizeBytes   Int
-  sha256      String
-  storageKey  String   @unique
-  uploadedBy  String
-  createdAt   DateTime @default(now())
+  id           String      @id @default(uuid())
+  proposalId   String?
+  proposal     Proposal?   @relation(fields: [proposalId], references: [id])
+  depositId    String?
+  deposit      Deposit?    @relation(fields: [depositId], references: [id])
+  withdrawalId String?
+  withdrawal   Withdrawal? @relation(fields: [withdrawalId], references: [id])
+  clientId     String
+  client       Client      @relation(fields: [clientId], references: [id])
+  kind         String // DEPOSIT_PROOF, PAYOUT_PROOF
+  filename     String
+  mimeType     String
+  sizeBytes    Int
+  sha256       String
+  storageKey   String      @unique
+  uploadedBy   String
+  createdAt    DateTime    @default(now())
 }

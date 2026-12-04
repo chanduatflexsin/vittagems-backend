@@ -8,19 +8,11 @@ process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:po
 process.env.REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 process.env.API_KEY_SECRET = process.env.API_KEY_SECRET || 'test-api-key-secret-value';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-value';
-process.env.QUORUM_RPC_URL = process.env.QUORUM_RPC_URL || 'http://localhost:8545';
-process.env.QUORUM_CHAIN_ID = process.env.QUORUM_CHAIN_ID || '7001';
-process.env.VITTAGEM_CONTRACT_ADDRESS = process.env.VITTAGEM_CONTRACT_ADDRESS || '0x0000000000000000000000000000000000000000';
+process.env.RPC_URL = process.env.RPC_URL || 'http://localhost:8545';
+process.env.CHAIN_ID = process.env.CHAIN_ID || '11155111';
+process.env.VITTAGEM_CONTRACT_ADDRESS = process.env.VITTAGEM_CONTRACT_ADDRESS || '0xBeC718035fcd100A6949B768Aa7861D353079d5B';
+process.env.KYC_REGISTRY_ADDRESS = process.env.KYC_REGISTRY_ADDRESS || '0x9abd7C94EA3Dbf71D1FCd2c81A9A60B9365AA9a0';
 process.env.KYC_ADMIN_API_KEY = process.env.KYC_ADMIN_API_KEY || 'test-kyc-admin-key-value-at-least-32-characters';
-process.env.KYC_COMPLIANCE_REGISTRY_ADDRESS = process.env.KYC_COMPLIANCE_REGISTRY_ADDRESS || '0x134d59C974792C5bAC41F02E5860AA4F56c44107';
-// Never broadcast real transactions from the unit test suite.
-process.env.BLOCKCHAIN_MODE = process.env.BLOCKCHAIN_MODE || 'mock';
-// The dev .env turns DAO verification on; the suite tests the direct flow by default
-// and switches the flag on explicitly in the DAO tests.
-process.env.DAO_VERIFICATION_ENABLED = 'false';
-// Whitelist enforcement is covered by its own tests; the rest of the suite
-// exercises the flows without it.
-process.env.WALLET_WHITELIST_ENABLED = 'false';
 // Well-known public Hardhat test account #0 key — not a real secret, safe for local/test use.
 // (The all-zero key is rejected by secp256k1: it must satisfy 0 < key < curve order.)
 process.env.BLOCKCHAIN_PRIVATE_KEY = process.env.BLOCKCHAIN_PRIVATE_KEY || '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';

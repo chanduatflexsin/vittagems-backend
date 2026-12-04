@@ -1,395 +1,456 @@
-import { prismaMock } from "../setup";
+import { prismaMock } from '../setup';
+import { makeBlockchainMock, ADDR, depositProposal, withdrawalProposal, settlement } from '../helpers/chain';
 
-jest.mock("../../src/modules/webhooks/webhook.service", () => ({
-  WebhookService: { dispatch: jest.fn().mockResolvedValue(undefined) },
+jest.mock('../../src/blockchain/BlockchainService', () => ({
+  blockchainService: require('../helpers/chain').makeBlockchainMock(),
+}));
+jest.mock('../../src/blockchain/KYCComplianceService', () => ({ kycComplianceService: {} }));
+jest.mock('../../src/modules/webhooks/webhook.service', () => ({ WebhookService: { dispatch: jest.fn().mockResolvedValue(undefined) } }));
+const mockSigner = { sign: 'dao-member-signer' };
+jest.mock('../../src/blockchain/DaoSignerRegistry', () => ({
+  daoSigners: {
+    has: jest.fn().mockReturnValue(true),
+    get: jest.fn((address: string) => ({ address, signer: mockSigner })),
+    addresses: jest.fn().mockReturnValue([]),
+  },
 }));
 
-import { DaoService } from "../../src/modules/dao/dao.service";
-import { transactionQueue } from "../../src/workers/transaction.worker";
-import { env } from "../../src/config/env";
+import { DaoService } from '../../src/modules/dao/dao.service';
+import { transactionQueue } from '../../src/workers/transaction.worker';
+import { blockchainService } from '../../src/blockchain/BlockchainService';
+import { WebhookService } from '../../src/modules/webhooks/webhook.service';
+import { daoSigners } from '../../src/blockchain/DaoSignerRegistry';
+import { AppError } from '../../src/utils/errors';
+import { ethers } from 'ethers';
+import { env } from '../../src/config/env';
 
-const member = { id: "m1", name: "Priya" };
-const future = () => new Date(Date.now() + 10 * 60_000);
+const chain = blockchainService as unknown as ReturnType<typeof makeBlockchainMock>;
+const member = { id: 'm1', name: 'Priya', walletAddress: ADDR.dao1 };
+const future = () => new Date(Date.now() + 600_000);
 const past = () => new Date(Date.now() - 60_000);
 
-const baseProposal = (overrides: Record<string, any> = {}) => ({
-  id: "p1",
-  mode: "OFFCHAIN",
-  clientId: "c1",
-  type: "DEPOSIT",
-  state: "PENDING",
-  amount: { toString: () => "1000" },
-  providerAddress: "0xabc",
-  referenceId: "INV-1",
-  depositId: "d1",
-  withdrawalId: null,
-  payoutReference: null,
-  quorumRequired: 2,
-  votesFor: 0,
-  votesAgainst: 0,
-  expiresAt: future(),
-  extensionCount: 0,
-  bankDelayFlagged: false,
-  ...overrides,
+const proposal = (over: Record<string, any> = {}) => ({
+  id: 'p1', clientId: 'c1', type: 'DEPOSIT', state: 'PENDING', amount: { toString: () => '100' },
+  providerAddress: ADDR.partnerA, referenceId: 'REF-1', depositId: 'd1', withdrawalId: null, payoutReference: null,
+  quorumRequired: 2, votesFor: 0, votesAgainst: 0, expiresAt: future(), extensionCount: 0, bankDelayFlagged: false,
+  client: { id: 'c1', name: 'XPZ' }, deposit: { id: 'd1', status: 'PENDING_MINT_APPROVAL', currency: 'USD', Documents: [] }, withdrawal: null,
+  Votes: [], Events: [], createdAt: new Date(), ...over,
 });
 
-const fullProposal = (overrides: Record<string, any> = {}) => ({
-  ...baseProposal(overrides),
-  client: { id: "c1", name: "XPZ Corp" },
-  deposit: { id: "d1", status: "PENDING_VERIFICATION", currency: "USD" },
-  withdrawal: null,
-  Votes: [],
-  Events: [],
-  Documents: [],
-  createdAt: new Date(),
-  ...overrides,
-});
-
-/** Arrange the calls castVote makes, then the getProposal it returns. */
-const arrangeVote = (
-  proposal: any,
-  votesFor: number,
-  votesAgainst: number,
-  activeMembers = 3,
-) => {
-  prismaMock.proposal.findUnique
-    .mockResolvedValueOnce(proposal as any)
-    .mockResolvedValueOnce(fullProposal(proposal) as any);
-  prismaMock.proposalVote.create.mockResolvedValue({} as any);
-  prismaMock.proposalVote.count
-    .mockResolvedValueOnce(votesFor)
-    .mockResolvedValueOnce(votesAgainst);
-  prismaMock.daoMember.count.mockResolvedValue(activeMembers);
-  prismaMock.proposal.update.mockResolvedValue({
-    ...proposal,
-    votesFor,
-    votesAgainst,
-  } as any);
+const mockProposalRow = (over: Record<string, any> = {}) => {
+  const row = proposal(over);
+  prismaMock.proposal.findUnique.mockResolvedValue(row as any);
+  prismaMock.proposal.findUniqueOrThrow.mockResolvedValue(row as any);
+  prismaMock.proposal.update.mockResolvedValue(row as any);
+  prismaMock.proposal.updateMany.mockResolvedValue({ count: 1 });
   prismaMock.proposalEvent.create.mockResolvedValue({} as any);
-  prismaMock.proposal.updateMany.mockResolvedValue({ count: 1 } as any);
+  prismaMock.transaction.updateMany.mockResolvedValue({ count: 1 });
+  prismaMock.proposalVote.findMany.mockResolvedValue([]);
+  return row;
 };
 
-describe("DaoService.castVote - guards", () => {
-  it("rejects a decision other than APPROVE/REJECT", async () => {
-    await expect(
-      DaoService.castVote("p1", member, "MAYBE"),
-    ).rejects.toMatchObject({ statusCode: 400 });
+describe('DaoService.registerMember (admin action, wallet-based)', () => {
+  it('registers a wallet that already holds DAO_MEMBER on-chain - no secret is stored', async () => {
+    prismaMock.daoMember.findUnique.mockResolvedValue(null);
+    prismaMock.daoMember.create.mockResolvedValue({ id: 'm1', name: 'Priya' } as any);
+
+    const res = await DaoService.registerMember('Priya', ADDR.dao1);
+
+    expect(chain.hasRole).toHaveBeenCalledWith('DAO_MEMBER', ADDR.dao1);
+    expect(prismaMock.daoMember.create).toHaveBeenCalledWith({ data: expect.objectContaining({ walletAddress: ADDR.dao1 }) });
+    expect(res).toMatchObject({ memberId: 'm1', walletAddress: ADDR.dao1 });
+    expect(res).not.toHaveProperty('token');
   });
 
-  it("refuses votes on a proposal that is no longer PENDING", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({ state: "APPROVED" }) as any,
-    );
-    await expect(
-      DaoService.castVote("p1", member, "APPROVE"),
-    ).rejects.toMatchObject({ statusCode: 409 });
+  it('requires a wallet address', async () => {
+    await expect(DaoService.registerMember('Priya', '')).rejects.toMatchObject({ statusCode: 400 });
   });
 
-  it("refuses a withdrawal vote before the payout reference is submitted", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({
-        type: "WITHDRAWAL",
-        depositId: null,
-        withdrawalId: "w1",
-        payoutReference: null,
-      }) as any,
-    );
-    await expect(DaoService.castVote("p1", member, "APPROVE")).rejects.toThrow(
-      /payout reference/,
-    );
-    expect(prismaMock.proposalVote.create).not.toHaveBeenCalled();
+  it('refuses a wallet that lacks DAO_MEMBER on-chain', async () => {
+    chain.hasRole.mockResolvedValueOnce(false);
+    await expect(DaoService.registerMember('Priya', ADDR.dao1)).rejects.toMatchObject({ statusCode: 403, code: 'NOT_DAO_MEMBER_ONCHAIN' });
   });
 
-  it("requires a comment when rejecting", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(baseProposal() as any);
-    await expect(
-      DaoService.castVote("p1", member, "REJECT"),
-    ).rejects.toMatchObject({ statusCode: 400 });
+  it('409s when the wallet is already an active member', async () => {
+    prismaMock.daoMember.findUnique.mockResolvedValue({ name: 'Other', isActive: true } as any);
+    await expect(DaoService.registerMember('Priya', ADDR.dao1)).rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it("turns a duplicate vote into a 409", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(baseProposal() as any);
-    prismaMock.proposalVote.create.mockRejectedValue({ code: "P2002" });
-    await expect(
-      DaoService.castVote("p1", member, "APPROVE"),
-    ).rejects.toMatchObject({ statusCode: 409 });
-  });
-
-  it("expires instead of voting when the window has already passed", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({ expiresAt: past() }) as any,
-    );
-    prismaMock.proposal.updateMany.mockResolvedValue({ count: 1 } as any);
-    await expect(DaoService.castVote("p1", member, "APPROVE")).rejects.toThrow(
-      /expired/,
-    );
-    expect(prismaMock.proposal.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ state: "EXPIRED" }),
-      }),
-    );
+  it('re-activates a previously removed member', async () => {
+    prismaMock.daoMember.findUnique.mockResolvedValue({ id: 'm9', name: 'Old', isActive: false } as any);
+    prismaMock.daoMember.update.mockResolvedValue({ id: 'm9', name: 'Priya' } as any);
+    await DaoService.registerMember('Priya', ADDR.dao1);
+    expect(prismaMock.daoMember.update).toHaveBeenCalledWith({ where: { id: 'm9' }, data: { name: 'Priya', isActive: true } });
   });
 });
 
-describe("DaoService.castVote - deposit outcomes", () => {
-  it("does not resolve while below quorum", async () => {
-    arrangeVote(baseProposal(), 1, 0);
-    await DaoService.castVote("p1", member, "APPROVE");
-    expect(prismaMock.proposal.updateMany).not.toHaveBeenCalled();
-    expect(transactionQueue.add).not.toHaveBeenCalled();
+describe('DaoService.confirmVote (vote sent from the member\'s own wallet)', () => {
+  const txHash = '0x' + 'a1'.repeat(32);
+  const refHash = ethers.id('REF-1');
+  const voteEvent = (over: Record<string, any> = {}) => ({
+    name: 'DepositVoteCast',
+    args: { referenceId: { hash: refHash }, voter: ADDR.dao1, approve: true, comment: 'ok', ...over },
+  });
+  const receipt = (over: Record<string, any> = {}) => ({ status: 1, to: env.VITTAGEM_CONTRACT_ADDRESS, from: ADDR.dao1, logs: [], ...over });
+
+  beforeEach(() => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 1 }));
+    (chain as any).getReceipt = jest.fn().mockResolvedValue(receipt());
+    (chain as any).parseEvents = jest.fn().mockReturnValue([voteEvent()]);
   });
 
-  it("on quorum: verifies the deposit and releases the waiting mint to the chain", async () => {
-    arrangeVote(baseProposal(), 2, 0);
-    prismaMock.transaction.findMany.mockResolvedValue([
-      {
-        id: "tx1",
-        toAddress: "0xabc",
-        amount: { toString: () => "1000" },
-        corridor: "IN-IN",
-      },
-    ] as any);
-
-    await DaoService.castVote("p1", member, "APPROVE");
-
-    expect(prismaMock.deposit.update).toHaveBeenCalledWith({
-      where: { id: "d1" },
-      data: { status: "VERIFIED" },
-    });
-    expect(prismaMock.transaction.update).toHaveBeenCalledWith({
-      where: { id: "tx1" },
-      data: { status: "PENDING", proposalId: "p1" },
-    });
-    expect(transactionQueue.add).toHaveBeenCalledWith("process-mint", {
-      transactionId: "tx1",
-      toAddress: "0xabc",
-      amount: "1000",
-      referenceId: "INV-1",
-      corridor: "IN-IN",
-    });
+  it('rejects a malformed hash', async () => {
+    await expect(DaoService.confirmVote('p1', member, '0x12')).rejects.toMatchObject({ statusCode: 400 });
   });
 
-  it("once approval is impossible: rejects the deposit and fails the waiting mint", async () => {
-    // 3 members, quorum 2: two rejections leave only one possible approval.
-    arrangeVote(baseProposal(), 0, 2, 3);
-    prismaMock.proposalVote.findMany.mockResolvedValue([
-      { comment: "UTR not on statement" },
-    ] as any);
+  it('409s while the transaction is not mined', async () => {
+    (chain as any).getReceipt.mockResolvedValue(null);
+    await expect(DaoService.confirmVote('p1', member, txHash)).rejects.toMatchObject({ statusCode: 409 });
+  });
 
-    await DaoService.castVote("p1", member, "REJECT", "UTR not on statement");
+  it('rejects a reverted transaction', async () => {
+    (chain as any).getReceipt.mockResolvedValue(receipt({ status: 0 }));
+    await expect(DaoService.confirmVote('p1', member, txHash)).rejects.toMatchObject({ statusCode: 400 });
+  });
 
-    expect(prismaMock.deposit.update).toHaveBeenCalledWith({
-      where: { id: "d1" },
-      data: { status: "REJECTED" },
-    });
+  it('rejects a transaction with no vote event from the settlement contract', async () => {
+    (chain as any).parseEvents.mockReturnValue([]);
+    await expect(DaoService.confirmVote('p1', member, txHash)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('accepts a vote the wallet routed through a forwarder/smart-account (receipt.to is not the settlement)', async () => {
+    (chain as any).getReceipt.mockResolvedValue(receipt({ to: ADDR.partnerB }));
+    await DaoService.confirmVote('p1', member, txHash);
+    expect(prismaMock.proposalVote.upsert).toHaveBeenCalled();
+  });
+
+  it("rejects someone else's vote, or a vote on another proposal", async () => {
+    (chain as any).parseEvents.mockReturnValue([voteEvent({ voter: ADDR.dao2 })]);
+    await expect(DaoService.confirmVote('p1', member, txHash)).rejects.toMatchObject({ statusCode: 400 });
+    (chain as any).parseEvents.mockReturnValue([voteEvent({ referenceId: { hash: ethers.id('OTHER') } })]);
+    await expect(DaoService.confirmVote('p1', member, txHash)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('records the verified vote with its tx hash and syncs the chain outcome', async () => {
+    await DaoService.confirmVote('p1', member, txHash);
+
+    expect(prismaMock.proposalVote.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ create: expect.objectContaining({ memberId: 'm1', decision: 'APPROVE', comment: 'ok', txHash }) }),
+    );
+    expect(chain.getDepositProposal).toHaveBeenCalled();
+  });
+});
+
+describe('DaoService.castVote', () => {
+  beforeEach(() => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 1 }));
+  });
+
+  it('rejects an unknown decision and a REJECT without a comment', async () => {
+    await expect(DaoService.castVote('p1', member, 'MAYBE')).rejects.toMatchObject({ statusCode: 400 });
+    await expect(DaoService.castVote('p1', member, 'REJECT', '  ')).rejects.toMatchObject({ statusCode: 400 });
+    expect(chain.voteOnDeposit).not.toHaveBeenCalled();
+  });
+
+  it('a member without a bound wallet cannot vote', async () => {
+    await expect(DaoService.castVote('p1', { ...member, walletAddress: null }, 'APPROVE')).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('409s when the proposal is not open for voting', async () => {
+    mockProposalRow({ state: 'EXECUTED' });
+    await expect(DaoService.castVote('p1', member, 'APPROVE')).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('a withdrawal cannot be voted on until the payout proof is on-chain', async () => {
+    mockProposalRow({ type: 'WITHDRAWAL', depositId: null, withdrawalId: 'w1' });
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ payoutProofSubmitted: false }));
+    await expect(DaoService.castVote('p1', member, 'APPROVE')).rejects.toMatchObject({ statusCode: 409 });
+    expect(chain.voteOnWithdrawal).not.toHaveBeenCalled();
+  });
+
+  it("signs voteOnDeposit with the MEMBER's own signer, not the operator", async () => {
+    await DaoService.castVote('p1', member, 'APPROVE', 'UTR matches');
+
+    expect(daoSigners.get).toHaveBeenCalledWith(ADDR.dao1);
+    expect(chain.voteOnDeposit).toHaveBeenCalledWith(mockSigner, 'REF-1', true, 'UTR matches');
+    expect(prismaMock.proposalVote.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ create: expect.objectContaining({ memberId: 'm1', decision: 'APPROVE', txHash: '0xvote' }) }),
+    );
+  });
+
+  it('passes approve=false and the rejection comment on-chain', async () => {
+    await DaoService.castVote('p1', member, 'REJECT', 'UTR not on statement');
+    expect(chain.voteOnDeposit).toHaveBeenCalledWith(mockSigner, 'REF-1', false, 'UTR not on statement');
+  });
+
+  it('maps the contract "Already voted" revert to 409', async () => {
+    chain.voteOnDeposit.mockRejectedValueOnce(new AppError('Blockchain voteOnDeposit failed: Already voted', 500, 'BLOCKCHAIN_ERROR'));
+    await expect(DaoService.castVote('p1', member, 'APPROVE')).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/already voted/i) });
+  });
+
+  it('forbids a wallet that lost DAO_MEMBER on-chain', async () => {
+    chain.hasRole.mockResolvedValueOnce(false);
+    await expect(DaoService.castVote('p1', member, 'APPROVE')).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('when the vote reaches on-chain quorum the contract mints: deposit MINTED, tx CONFIRMED with the mint hash', async () => {
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 2, status: 'APPROVED' }));
+    chain.getSettlement.mockResolvedValue(settlement());
+    chain.voteOnDeposit.mockResolvedValue({ txHash: '0xmintvote', blockNumber: 5, events: [{ name: 'DepositVoteCast', args: {} }, { name: 'MintCompleted', args: {} }] });
+
+    await DaoService.castVote('p1', member, 'APPROVE');
+
+    expect(prismaMock.proposal.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ state: 'EXECUTED', executeTxHash: '0xmintvote' }) }),
+    );
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'MINTED' } });
     expect(prismaMock.transaction.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ status: "FAILED" }),
-      }),
+      expect.objectContaining({ data: { status: 'CONFIRMED', blockchainTxHash: '0xmintvote' } }),
     );
-    expect(transactionQueue.add).not.toHaveBeenCalled();
+    expect(WebhookService.dispatch).toHaveBeenCalledWith('c1', 'mint.completed', expect.objectContaining({ blockchainTxHash: '0xmintvote' }));
+  });
+});
+
+describe('DaoService.sync - deposits', () => {
+  it('quorum rejection: deposit REJECTED, mint transaction FAILED, nothing minted', async () => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ rejections: 2, status: 'REJECTED' }));
+    prismaMock.proposalVote.findMany.mockResolvedValue([{ comment: 'UTR mismatch' }] as any);
+
+    await DaoService.sync('p1', { txHash: '0xrej', events: [{ name: 'DepositProposalRejected', args: {} }] });
+
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'REJECTED' } });
+    expect(prismaMock.transaction.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED' }) }));
+    expect(chain.getSettlement).not.toHaveBeenCalled();
   });
 
-  it("does not double-execute when another vote already resolved the proposal", async () => {
-    arrangeVote(baseProposal(), 2, 0);
-    prismaMock.proposal.updateMany.mockResolvedValue({ count: 0 } as any);
-    prismaMock.transaction.findMany.mockResolvedValue([
-      { id: "tx1", toAddress: "0xabc", amount: 1, corridor: null },
-    ] as any);
+  it('expiry: deposit EXPIRED', async () => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ status: 'EXPIRED' }));
 
-    await DaoService.castVote("p1", member, "APPROVE");
+    await DaoService.sync('p1');
 
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'EXPIRED' } });
+    expect(chain.findEventTx).toHaveBeenCalledWith('DepositProposalExpired', 'REF-1');
+  });
+
+  it('a vote cast outside this API is picked up and its mint hash found from chain events', async () => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 2, status: 'APPROVED' }));
+    chain.getSettlement.mockResolvedValue(settlement());
+    chain.findEventTx.mockResolvedValue('0xoutofband');
+
+    await DaoService.sync('p1');
+
+    expect(chain.findEventTx).toHaveBeenCalledWith('MintCompleted', 'REF-1');
+    expect(prismaMock.proposal.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ executeTxHash: '0xoutofband' }) }));
+  });
+
+  it('is idempotent: a proposal already resolved is not processed twice', async () => {
+    mockProposalRow({ state: 'EXECUTED' });
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 2, status: 'APPROVED' }));
+    await DaoService.sync('p1');
     expect(prismaMock.deposit.update).not.toHaveBeenCalled();
-    expect(transactionQueue.add).not.toHaveBeenCalled();
+    expect(WebhookService.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('only mirrors counts while the on-chain proposal is still PENDING', async () => {
+    mockProposalRow();
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ approvals: 1 }));
+    await DaoService.sync('p1');
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ votesFor: 1 }) }));
+    expect(prismaMock.proposal.updateMany).not.toHaveBeenCalled();
   });
 });
 
-describe("DaoService.castVote - withdrawal outcomes", () => {
-  const withdrawal = () =>
-    baseProposal({
-      type: "WITHDRAWAL",
-      depositId: null,
-      withdrawalId: "w1",
-      payoutReference: "UTR-1",
-    });
+describe('DaoService.sync - withdrawals', () => {
+  const wd = { type: 'WITHDRAWAL', depositId: null, withdrawalId: 'w1' };
 
-  it("on quorum: queues a separately tracked hold release before the burn", async () => {
-    arrangeVote(withdrawal(), 2, 0);
-    prismaMock.transaction.findFirst.mockResolvedValue({
-      id: "burn1",
-      amount: { toString: () => "1000" },
-    } as any);
-    prismaMock.transaction.create.mockResolvedValue({ id: "release1" } as any);
+  it('quorum approval: contract burned -> withdrawal SETTLED, burn CONFIRMED', async () => {
+    mockProposalRow(wd);
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ approvals: 2, status: 'APPROVED', payoutProofSubmitted: true, payoutBankReference: 'UTR9' }));
 
-    await DaoService.castVote("p1", member, "APPROVE");
+    await DaoService.sync('p1', { txHash: '0xburn', events: [{ name: 'BurnCompleted', args: {} }] });
 
-    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({
-      where: { id: "w1" },
-      data: { status: "BURN_PENDING" },
-    });
-    expect(prismaMock.transaction.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        type: "RELEASE",
-        referenceId: "INV-1",
-        withdrawalId: "w1",
-        proposalId: "p1",
-        status: "PENDING",
-      }),
-    });
-    expect(transactionQueue.add).toHaveBeenCalledWith("process-release", {
-      transactionId: "release1",
-      amount: "1000",
-      referenceId: "INV-1",
-      continueBurnAfterRelease: true,
-    });
-    expect(transactionQueue.add).not.toHaveBeenCalledWith(
-      "process-burn",
-      expect.anything(),
+    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { status: 'SETTLED' } });
+    expect(prismaMock.transaction.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { status: 'CONFIRMED', blockchainTxHash: '0xburn' } }),
     );
   });
 
-  it("on rejection: releases the locked funds back instead of burning", async () => {
-    arrangeVote(withdrawal(), 0, 2, 3);
-    prismaMock.proposalVote.findMany.mockResolvedValue([
-      { comment: "payout bounced" },
-    ] as any);
-    prismaMock.transaction.create.mockResolvedValue({ id: "rel1" } as any);
+  it('quorum rejection: hold lifted -> withdrawal RELEASED, burn FAILED', async () => {
+    mockProposalRow(wd);
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ rejections: 2, status: 'REJECTED', payoutProofSubmitted: true }));
 
-    await DaoService.castVote("p1", member, "REJECT", "payout bounced");
+    await DaoService.sync('p1', { txHash: '0xrel', events: [{ name: 'WithdrawalRejected', args: {} }] });
 
-    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({
-      where: { id: "w1" },
-      data: { status: "RELEASE_PENDING" },
-    });
-    expect(prismaMock.transaction.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          type: "RELEASE",
-          referenceId: "INV-1",
-        }),
-      }),
-    );
-    expect(transactionQueue.add).toHaveBeenCalledWith(
-      "process-release",
-      expect.objectContaining({ transactionId: "rel1" }),
-    );
-    expect(transactionQueue.add).not.toHaveBeenCalledWith(
-      "process-burn",
-      expect.anything(),
-    );
+    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { status: 'RELEASED' } });
     expect(prismaMock.proposal.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          resolutionMessage: expect.stringContaining(
-            "Withdrawal not yet finished",
-          ),
-        }),
-      }),
+      expect.objectContaining({ data: expect.objectContaining({ state: 'REJECTED', releaseTxHash: '0xrel' }) }),
     );
+  });
+
+  it('expiry: withdrawal RELEASED', async () => {
+    mockProposalRow(wd);
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ status: 'EXPIRED' }));
+    await DaoService.sync('p1');
+    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { status: 'RELEASED' } });
+    expect(chain.findEventTx).toHaveBeenCalledWith('WithdrawalExpired', 'REF-1');
+  });
+
+  it('pending: a payout proof submitted on-chain moves the withdrawal LOCKED -> PAYOUT_SUBMITTED', async () => {
+    mockProposalRow(wd);
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ payoutProofSubmitted: true, payoutBankReference: 'UTR9' }));
+    await DaoService.sync('p1');
+    expect(prismaMock.withdrawal.updateMany).toHaveBeenCalledWith({ where: { id: 'w1', status: 'LOCKED' }, data: { status: 'PAYOUT_SUBMITTED' } });
   });
 });
 
-describe("DaoService.extend", () => {
-  it("adds the extension time and flags the bank delay", async () => {
-    const expiresAt = future();
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({ type: "WITHDRAWAL", expiresAt }) as any,
-    );
-    prismaMock.proposal.update.mockResolvedValue({ extensionCount: 1 } as any);
+describe('DaoService.markDepositSubmitted / markSubmissionFailed', () => {
+  it('opens voting: PENDING, on-chain expiry and quorum copied from the contract, deposit PENDING_MINT_APPROVAL', async () => {
+    mockProposalRow({ state: 'QUEUED' });
+    chain.getDepositProposal.mockResolvedValue(depositProposal());
 
-    await DaoService.extend("p1", {
-      actor: "client",
-      reason: "bank batch at 4pm",
-      clientId: "c1",
-    });
+    await DaoService.markDepositSubmitted('p1', { txHash: '0xsubmit', blockNumber: 1, events: [] });
 
-    const data = prismaMock.proposal.update.mock.calls[0][0].data as any;
-    expect(data.bankDelayFlagged).toBe(true);
-    expect((data.expiresAt as Date).getTime()).toBe(
-      expiresAt.getTime() + env.DAO_WITHDRAWAL_EXTENSION_MINUTES * 60_000,
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ state: 'PENDING', quorumRequired: 2, requestTxHash: '0xsubmit' }) }),
     );
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'PENDING_MINT_APPROVAL' } });
   });
 
-  it("stops at the maximum number of extensions", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({
-        type: "WITHDRAWAL",
-        extensionCount: env.DAO_MAX_EXTENSIONS,
-      }) as any,
-    );
-    await expect(
-      DaoService.extend("p1", {
-        actor: "client",
-        reason: "still waiting",
-        clientId: "c1",
-      }),
-    ).rejects.toThrow(/extensions have already been used/);
-  });
-
-  it("does not let a client extend a deposit", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({ type: "DEPOSIT" }) as any,
-    );
-    await expect(
-      DaoService.extend("p1", { actor: "client", reason: "x", clientId: "c1" }),
-    ).rejects.toMatchObject({
-      statusCode: 400,
-    });
-  });
-
-  it("cannot revive a window that has already closed", async () => {
-    prismaMock.proposal.findUnique.mockResolvedValue(
-      baseProposal({ type: "WITHDRAWAL", expiresAt: past() }) as any,
-    );
-    await expect(
-      DaoService.extend("p1", { actor: "Priya", reason: "late" }),
-    ).rejects.toThrow(/already closed/);
-  });
-
-  it("requires a reason", async () => {
-    await expect(
-      DaoService.extend("p1", { actor: "Priya", reason: "  " }),
-    ).rejects.toMatchObject({ statusCode: 400 });
+  it('a failed withdrawal lock fails the withdrawal and its pending burn', async () => {
+    mockProposalRow({ state: 'QUEUED', type: 'WITHDRAWAL', depositId: null, withdrawalId: 'w1' });
+    await DaoService.markSubmissionFailed('p1', 'boom');
+    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { status: 'FAILED' } });
   });
 });
 
-describe("DaoService.sweepExpired", () => {
-  it("expires overdue proposals but leaves a withdrawal whose lock is still being placed", async () => {
-    prismaMock.proposal.findMany.mockResolvedValue([
-      { ...baseProposal({ id: "dep", expiresAt: past() }), withdrawal: null },
-      {
-        ...baseProposal({
-          id: "locking",
-          type: "WITHDRAWAL",
-          depositId: null,
-          withdrawalId: "w1",
-          expiresAt: past(),
-        }),
-        withdrawal: { status: "LOCK_PENDING" },
-      },
-    ] as any);
-    prismaMock.proposal.updateMany.mockResolvedValue({ count: 1 } as any);
+describe('DaoService expiry sweeper', () => {
+  it('queues expiry for a proposal whose window passed on-chain time (jobId dedups)', async () => {
+    const row = mockProposalRow({ expiresAt: past() });
+    prismaMock.proposal.findMany.mockResolvedValue([row] as any);
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ expiresAt: past() }));
 
-    const closed = await DaoService.sweepExpired();
+    const queued = await DaoService.sweepExpired();
 
-    expect(closed).toBe(1);
-    expect(prismaMock.proposal.updateMany).toHaveBeenCalledTimes(1);
-    expect(prismaMock.proposal.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: "dep", state: "PENDING" } }),
-    );
+    expect(queued).toBe(1);
+    expect(transactionQueue.add).toHaveBeenCalledWith('process-expire', { proposalId: 'p1' }, expect.objectContaining({ jobId: 'expire-p1' }));
+  });
+
+  it('does not queue proposals still inside their window', async () => {
+    const row = mockProposalRow();
+    prismaMock.proposal.findMany.mockResolvedValue([row] as any);
+    chain.getDepositProposal.mockResolvedValue(depositProposal());
+    expect(await DaoService.sweepExpired()).toBe(0);
+  });
+
+  it('expireOnChain calls expireDepositProposal and syncs to EXPIRED', async () => {
+    mockProposalRow({ expiresAt: past() });
+    chain.getDepositProposal.mockResolvedValueOnce(depositProposal({ expiresAt: past() })).mockResolvedValue(depositProposal({ status: 'EXPIRED' }));
+    chain.expireDepositProposal.mockResolvedValue({ txHash: '0xexp', blockNumber: 9, events: [{ name: 'DepositProposalExpired', args: {} }] });
+
+    await DaoService.expireOnChain('p1');
+
+    expect(chain.expireDepositProposal).toHaveBeenCalledWith('REF-1');
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'EXPIRED' } });
+  });
+
+  it('expireWithdrawalProposal for lapsed withdrawals', async () => {
+    mockProposalRow({ type: 'WITHDRAWAL', depositId: null, withdrawalId: 'w1', expiresAt: past() });
+    chain.getWithdrawalProposal.mockResolvedValueOnce(withdrawalProposal({ expiresAt: past() })).mockResolvedValue(withdrawalProposal({ status: 'EXPIRED' }));
+
+    await DaoService.expireOnChain('p1');
+
+    expect(chain.expireWithdrawalProposal).toHaveBeenCalledWith('REF-1');
+    expect(prismaMock.withdrawal.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { status: 'RELEASED' } });
+  });
+
+  it('skips the expiry transaction if the window was extended in the meantime', async () => {
+    mockProposalRow({ type: 'WITHDRAWAL', depositId: null, withdrawalId: 'w1', expiresAt: past() });
+    chain.getWithdrawalProposal.mockResolvedValue(withdrawalProposal({ expiresAt: future(), extensionsUsed: 1 }));
+    prismaMock.proposal.update.mockResolvedValue(proposal({ type: 'WITHDRAWAL', expiresAt: future() }) as any);
+
+    await DaoService.expireOnChain('p1');
+
+    expect(chain.expireWithdrawalProposal).not.toHaveBeenCalled();
   });
 });
 
-describe("DaoService.verificationSummary", () => {
-  it("returns null when there is no proposal", () => {
-    expect(DaoService.verificationSummary(null)).toBeNull();
+describe('DaoService.recoverSubmission', () => {
+  it('adopts an on-chain deposit proposal that the DB recorded as FAILED', async () => {
+    mockProposalRow({ state: 'FAILED' });
+    chain.getDepositProposal.mockResolvedValue(depositProposal());
+    chain.findEventTx.mockResolvedValue('0xcreated');
+
+    expect(await DaoService.recoverSubmission('p1')).toBe(true);
+
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ state: 'PENDING', requestTxHash: '0xcreated' }) }));
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'PENDING_MINT_APPROVAL' } });
+    expect(prismaMock.transaction.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'AWAITING_APPROVAL' }) }));
   });
 
-  it("marks a pending withdrawal without a payout reference as awaiting proof", () => {
-    const summary = DaoService.verificationSummary(
-      baseProposal({ type: "WITHDRAWAL" }) as any,
-    );
-    expect(summary?.awaitingPayoutProof).toBe(true);
-    expect(summary?.secondsRemaining).toBeGreaterThan(0);
+  it('does nothing when the chain has no such proposal', async () => {
+    mockProposalRow({ state: 'FAILED' });
+    chain.getDepositProposal.mockResolvedValue(depositProposal({ status: 'NONE', exists: false }));
+    expect(await DaoService.recoverSubmission('p1')).toBe(false);
+    expect(prismaMock.deposit.update).not.toHaveBeenCalled();
+  });
+
+  it('ignores proposals that are not QUEUED/FAILED', async () => {
+    mockProposalRow({ state: 'PENDING' });
+    expect(await DaoService.recoverSubmission('p1')).toBe(false);
+  });
+
+  it('the sweeper recovers recent FAILED submissions', async () => {
+    const stuck = proposal({ state: 'FAILED' });
+    prismaMock.proposal.findMany.mockResolvedValueOnce([stuck] as any).mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    mockProposalRow({ state: 'FAILED' });
+    chain.getDepositProposal.mockResolvedValue(depositProposal());
+    await DaoService.sweepExpired();
+    expect(prismaMock.deposit.update).toHaveBeenCalledWith({ where: { id: 'd1' }, data: { status: 'PENDING_MINT_APPROVAL' } });
+  });
+});
+
+describe('DaoService.backfillHashes', () => {
+  beforeEach(() => { prismaMock.proposalVote.findMany.mockResolvedValue([]); });
+
+  it('records the mint transaction hash that could not be read at resolution time', async () => {
+    const row = proposal({ state: 'EXECUTED', executeTxHash: null, requestTxHash: '0xreq' });
+    prismaMock.proposal.findMany.mockResolvedValue([row] as any);
+    prismaMock.proposal.update.mockResolvedValue(row as any);
+    prismaMock.transaction.findFirst.mockResolvedValue({ id: 'tx1', blockchainTxHash: null } as any);
+    chain.findEventTx.mockResolvedValue('0xmint');
+
+    await DaoService.backfillHashes();
+
+    expect(chain.findEventTx).toHaveBeenCalledWith('MintCompleted', 'REF-1');
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith({ where: { id: 'p1' }, data: { executeTxHash: '0xmint' } });
+    expect(prismaMock.transaction.update).toHaveBeenCalledWith({ where: { id: 'tx1' }, data: { blockchainTxHash: '0xmint' } });
+  });
+
+  it('reads the mint hash from the vote receipts when the RPC cannot serve eth_getLogs', async () => {
+    const row = proposal({ state: 'EXECUTED', executeTxHash: null, requestTxHash: '0xreq' });
+    prismaMock.proposal.findMany.mockResolvedValue([row] as any);
+    prismaMock.proposal.update.mockResolvedValue(row as any);
+    prismaMock.transaction.findFirst.mockResolvedValue(null);
+    prismaMock.proposalVote.findMany.mockResolvedValue([{ txHash: '0xvote2' }, { txHash: '0xvote1' }] as any);
+    (chain as any).getReceipt = jest.fn(async (h: string) => ({ logs: [h] }));
+    (chain as any).parseEvents = jest.fn((logs: string[]) => (logs[0] === '0xvote2' ? [{ name: 'MintCompleted', args: {} }] : [{ name: 'DepositVoteCast', args: {} }]));
+    chain.findEventTx.mockResolvedValue(null);
+
+    await DaoService.backfillHashes();
+
+    expect(prismaMock.proposal.update).toHaveBeenCalledWith({ where: { id: 'p1' }, data: { executeTxHash: '0xvote2' } });
+    expect(chain.findEventTx).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing when the lookup finds no event', async () => {
+    prismaMock.proposal.findMany.mockResolvedValue([proposal({ state: 'EXECUTED', executeTxHash: null, requestTxHash: '0xreq' })] as any);
+    chain.findEventTx.mockResolvedValue(null);
+    await DaoService.backfillHashes();
+    expect(prismaMock.proposal.update).not.toHaveBeenCalled();
   });
 });

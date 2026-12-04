@@ -12,10 +12,8 @@
     "db:push": "prisma db push",
     "db:generate": "prisma generate",
     "verify:onchain": "ts-node scripts/verify-onchain.ts",
-    "e2e:api": "node scripts/e2e-api.mjs",
-    "demo:xpz": "node scripts/serve-demo.mjs",
-    "e2e:dao": "node scripts/e2e-dao.mjs",
-    "e2e:wallets": "node scripts/e2e-wallet-docs.mjs"
+    "e2e:onchain": "node scripts/e2e-onchain.mjs",
+    "demo": "npm --prefix demo/portal run dev"
   },
   "keywords": [],
   "author": "",

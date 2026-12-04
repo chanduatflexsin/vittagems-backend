@@ -10,85 +10,56 @@ const envSchema = z.object({
   REDIS_URL: z.string().url(),
   API_KEY_SECRET: z.string().min(16),
   JWT_SECRET: z.string().min(16),
-  QUORUM_RPC_URL: z.string().url(),
-  QUORUM_CHAIN_ID: z.string().transform(Number),
+  // ── Standard EVM network (Sepolia / BSC / any custom EVM) ─────
+  RPC_URL: z.string().url(),
+  // Optional second RPC used only for eth_getLogs (finding mint/burn transaction hashes). Some public
+  // RPCs refuse logs; point this at one that serves them (e.g. https://ethereum-sepolia-rpc.publicnode.com).
+  // Minimum gap between RPC calls (ms). 220 keeps a 5 req/s public endpoint under its limit.
+  RPC_MIN_INTERVAL_MS: z.string().default('220').transform(Number),
+  LOGS_RPC_URL: z.string().url().optional(),
+  CHAIN_ID: z.string().transform(Number),
+  // VittaGemsSettlement (inherits VittaGemsRBAC)
   VITTAGEM_CONTRACT_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  // KYCComplianceRegistry - must equal VittaGemsSettlement.kycRegistry()
+  KYC_REGISTRY_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  // Operator wallet: TREASURY_ADMIN (registerPartner, withdrawal admin calls) and
+  // SETTLEMENT_AGENT (transfer). DEFAULT_ADMIN on the contract lets it self-grant the latter.
   BLOCKCHAIN_PRIVATE_KEY: z.string().regex(/^0x[a-fA-F0-9]{64}$/),
-  KYC_ADMIN_API_KEY: z.string().min(32).optional(),
-  
-  KYC_CHAIN_ID: z.string().default('11155111').transform(Number),
-  KYC_COMPLIANCE_REGISTRY_ADDRESS: z
-    .string()
-    .regex(/^0x[a-fA-F0-9]{40}$/)
-    .default('0x134d59C974792C5bAC41F02E5860AA4F56c44107'),
+  // Wallet holding CLAIM_ISSUER_ROLE on the KYC registry. Defaults to the operator wallet.
   KYC_ISSUER_PRIVATE_KEY: z.string().regex(/^0x[a-fA-F0-9]{64}$/).optional(),
+  KYC_ADMIN_API_KEY: z.string().min(32).optional(),
 
-  // ── Settlement chain integration ──────────────────────────────
-  // 'live'  -> BlockchainService signs and broadcasts real transactions.
-  // 'mock'  -> deterministic fake tx hashes, no network (used in CI/tests).
-  BLOCKCHAIN_MODE: z.enum(['live', 'mock']).default('live'),
+  // JSON object { "<DAO member wallet address>": "<private key>" }. Each DAO member votes with
+  // its own DAO_MEMBER wallet; the API never votes with the operator key. Replace with a
+  // custody/KMS signer by implementing DaoSigner (src/blockchain/DaoSignerRegistry.ts).
+  DAO_MEMBER_KEYS: z
+    .string()
+    .default('{}')
+    .transform((raw, ctx) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+        for (const [addr, key] of Object.entries(parsed)) {
+          if (!/^0x[a-fA-F0-9]{40}$/.test(addr) || !/^0x[a-fA-F0-9]{64}$/.test(String(key))) {
+            throw new Error(`invalid entry for ${addr}`);
+          }
+        }
+        return parsed as Record<string, string>;
+      } catch (e: any) {
+        ctx.addIssue({ code: 'custom', message: `DAO_MEMBER_KEYS must be a JSON map of address -> private key (${e.message})` });
+        return z.NEVER;
+      }
+    }),
 
   // Decimals used when scaling fiat amounts to on-chain uint256 units.
-  // The deployed VittaGemsSettlement uses 18-decimal token units.
   SETTLEMENT_TOKEN_DECIMALS: z.string().default('18').transform(Number),
 
-  // Corridor label applied to mints when a request does not supply one.
+  // Corridor label applied to deposits when a request does not supply one.
   DEFAULT_CORRIDOR: z.string().default('DEFAULT'),
 
-  // ── Settlement contract generation ────────────────────────────
-  // 'v1' = VittaGemsSettlement (reference-keyed ledger, currently deployed).
-  // 'v2' = DAO-gated SettlementToken suite (ERC20 + DAOGovernor + registries).
-  SETTLEMENT_VERSION: z.enum(['v1', 'v2']).default('v1'),
-
-  // v2 contract addresses (required only when SETTLEMENT_VERSION=v2).
-  SETTLEMENT_TOKEN_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
-  DAO_GOVERNOR_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
-  PROVIDER_REGISTRY_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
-  PROOF_REGISTRY_ADDRESS: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
-
-  // Address a redeemed settlement is transferred to before it is burned on payout
-  // confirmation. Defaults to the operator wallet when unset. Must be (or will be
-  // auto-registered as) an approved partner on the settlement contract.
-  REDEMPTION_SINK_ADDRESS: z
-    .string()
-    .regex(/^0x[a-fA-F0-9]{40}$/)
-    .optional(),
-
-  // Optional: on-chain permissioning contracts (for admin/diagnostics tooling).
-  ACCOUNT_PERMISSIONING_ADDRESS: z
-    .string()
-    .regex(/^0x[a-fA-F0-9]{40}$/)
-    .optional(),
-  NODE_PERMISSIONING_ADDRESS: z
-    .string()
-    .regex(/^0x[a-fA-F0-9]{40}$/)
-    .optional(),
-
-  // ── DAO verification ──────────────────────────────────────────
-  // When enabled, deposits are not minted and withdrawals are not burned until
-  // DAO members vote to approve them. Off by default so the direct flow is unchanged.
-  DAO_VERIFICATION_ENABLED: z
-    .string()
-    .default('false')
-    .transform((v) => v === 'true'),
-  // Approvals needed to pass, and rejections needed to fail (as DAOGovernor.quorumThreshold).
-  DAO_QUORUM: z.string().default('2').transform(Number),
-  // How long the DAO has to verify an incoming deposit.
-  DAO_DEPOSIT_WINDOW_MINUTES: z.string().default('60').transform(Number),
-  // How long the client has to pay out fiat and get it verified before funds are released.
-  DAO_WITHDRAWAL_WINDOW_MINUTES: z.string().default('60').transform(Number),
-  // Extra time granted each time a bank delay is flagged, and how many times.
-  DAO_WITHDRAWAL_EXTENSION_MINUTES: z.string().default('30').transform(Number),
-  DAO_MAX_EXTENSIONS: z.string().default('2').transform(Number),
-  // How often expired verification windows are swept.
+  // How often the sweeper reconciles open proposals with the chain and expires lapsed ones.
+  // (Quorum, voting windows and extension limits are contract config: setDaoConfig.)
   DAO_SWEEP_INTERVAL_SECONDS: z.string().default('10').transform(Number),
-
-  // ── Wallet whitelist ──────────────────────────────────────────
-  // Nothing is minted or transferred to an address that is not whitelisted.
-  WALLET_WHITELIST_ENABLED: z
-    .string()
-    .default('true')
-    .transform((v) => v !== 'false'),
 
   // ── Proof documents ───────────────────────────────────────────
   PROOF_STORAGE_DIR: z.string().default('storage/proofs'),

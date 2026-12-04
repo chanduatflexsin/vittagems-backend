@@ -1,6 +1,8 @@
 import { PrismaClient } from '@prisma/client';
-import { env } from '../../config/env';
 import { logger } from '../../utils/logger';
+import { ethers } from 'ethers';
+import { blockchainService } from '../../blockchain/BlockchainService';
+import { kycComplianceService } from '../../blockchain/KYCComplianceService';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors';
 
 const prisma = new PrismaClient();
@@ -15,8 +17,14 @@ const prisma = new PrismaClient();
  * address that was never approved is never registered, so the chain and this list
  * stay in step.
  *
+ * Approval is a real on-chain act: VittaGemsSettlement.registerPartner (TREASURY_ADMIN) and
+ * KYCComplianceRegistry.setIdentity (CLAIM_ISSUER_ROLE) with the hash of the real off-chain
+ * KYC evidence. The wallet only becomes ACTIVE once both transactions confirm. Revocation
+ * calls revokeIdentity and removePartner.
+ *
  * Enforced in the API (request time) and again in the worker (just before signing),
- * so a wallet revoked mid-flight cannot slip a queued job through.
+ * so a wallet revoked mid-flight cannot slip a queued job through. Callers that are about
+ * to move value use assertEligible, which also checks the on-chain partner + KYC state.
  */
 
 const norm = (address: string) => address.trim().toLowerCase();
@@ -26,10 +34,6 @@ export class WalletService {
   /** Reject a malformed address early, before anything is written. */
   static assertValidAddress(address: string) {
     if (!isAddress(address)) throw new ValidationError('address must be a 0x-prefixed 40-character hex address');
-  }
-
-  static get enforced() {
-    return env.WALLET_WHITELIST_ENABLED;
   }
 
   /** A client asks for a wallet to be whitelisted. Idempotent per address. */
@@ -96,26 +100,95 @@ export class WalletService {
     };
   }
 
-  static async decide(walletId: string, decision: 'ACTIVE' | 'REJECTED' | 'REVOKED', memberName: string, reason?: string) {
+  /**
+   * Approve a PENDING wallet: registerPartner + setIdentity on-chain, then mark ACTIVE.
+   * `claimsHash` is the 32-byte hash of the off-chain KYC evidence package the DAO member
+   * reviewed; `validUntil` is when that attestation lapses (unix seconds or ISO date).
+   */
+  static async approve(walletId: string, memberName: string, kyc: { claimsHash?: string; validUntil?: number | string }) {
     const wallet = await prisma.whitelistedWallet.findUnique({ where: { id: walletId } });
     if (!wallet) throw new NotFoundError('Wallet not found');
-
-    if (decision === 'ACTIVE' && wallet.status === 'ACTIVE') return this.serialize(wallet);
-    if (decision !== 'ACTIVE' && !reason?.trim()) {
-      throw new ValidationError(`A reason is required to ${decision === 'REVOKED' ? 'revoke' : 'reject'} a wallet`);
+    if (wallet.status === 'ACTIVE') return this.serialize(wallet);
+    if (wallet.status !== 'PENDING') {
+      throw new ConflictError(`Only a PENDING wallet can be approved (this one is ${wallet.status})`);
     }
-    if (decision === 'REVOKED' && wallet.status !== 'ACTIVE') {
+
+    const claimsHash = (kyc.claimsHash || '').trim();
+    if (!/^0x[a-fA-F0-9]{64}$/.test(claimsHash) || /^0x0{64}$/.test(claimsHash)) {
+      throw new ValidationError('claimsHash must be the non-zero 32-byte hex hash of the off-chain KYC evidence');
+    }
+    const validUntil =
+      typeof kyc.validUntil === 'number' ? kyc.validUntil : Math.floor(new Date(String(kyc.validUntil ?? '')).getTime() / 1000);
+    if (!Number.isFinite(validUntil) || validUntil <= Math.floor(Date.now() / 1000)) {
+      throw new ValidationError('validUntil must be a future unix timestamp (seconds) or ISO date');
+    }
+
+    const address = ethers.getAddress(wallet.address);
+    let registerTxHash: string | undefined;
+    if (!(await blockchainService.isPartnerApproved(address))) {
+      registerTxHash = (await blockchainService.registerPartner(address, wallet.label)).txHash;
+    }
+    const kycTxHash = await kycComplianceService.setIdentity(address, validUntil, claimsHash);
+
+    const updated = await prisma.whitelistedWallet.update({
+      where: { id: walletId },
+      data: {
+        status: 'ACTIVE',
+        reason: null,
+        decidedBy: memberName,
+        decidedAt: new Date(),
+        onChainRegisteredAt: new Date(),
+        kycClaimsHash: claimsHash,
+        kycValidUntil: new Date(validUntil * 1000),
+        kycTxHash,
+        ...(registerTxHash ? { registerTxHash } : {}),
+      },
+    });
+    logger.info(`Wallet ${updated.address} approved by ${memberName}: registerPartner + setIdentity confirmed on-chain`);
+    return this.serialize(updated);
+  }
+
+  static async reject(walletId: string, memberName: string, reason?: string) {
+    if (!reason?.trim()) throw new ValidationError('A reason is required to reject a wallet');
+    const wallet = await prisma.whitelistedWallet.findUnique({ where: { id: walletId } });
+    if (!wallet) throw new NotFoundError('Wallet not found');
+    if (wallet.status !== 'PENDING') {
+      throw new ConflictError(`Only a PENDING wallet can be rejected (this one is ${wallet.status})`);
+    }
+    const updated = await prisma.whitelistedWallet.update({
+      where: { id: walletId },
+      data: { status: 'REJECTED', reason: reason.trim(), decidedBy: memberName, decidedAt: new Date() },
+    });
+    logger.info(`Wallet ${updated.address} rejected by ${memberName}`);
+    return this.serialize(updated);
+  }
+
+  /** Revoke: KYCComplianceRegistry.revokeIdentity and VittaGemsSettlement.removePartner. */
+  static async revoke(walletId: string, memberName: string, reason?: string) {
+    if (!reason?.trim()) throw new ValidationError('A reason is required to revoke a wallet');
+    const wallet = await prisma.whitelistedWallet.findUnique({ where: { id: walletId } });
+    if (!wallet) throw new NotFoundError('Wallet not found');
+    if (wallet.status !== 'ACTIVE') {
       throw new ConflictError(`Only an ACTIVE wallet can be revoked (this one is ${wallet.status})`);
     }
-    if (decision === 'REJECTED' && wallet.status !== 'PENDING') {
-      throw new ConflictError(`Only a PENDING wallet can be rejected (this one is ${wallet.status})`);
+
+    const address = ethers.getAddress(wallet.address);
+    const hashes: string[] = [await kycComplianceService.revokeIdentity(address)];
+    if (await blockchainService.isPartnerApproved(address)) {
+      hashes.push((await blockchainService.removePartner(address)).txHash);
     }
 
     const updated = await prisma.whitelistedWallet.update({
       where: { id: walletId },
-      data: { status: decision, reason: reason?.trim() || null, decidedBy: memberName, decidedAt: new Date() },
+      data: {
+        status: 'REVOKED',
+        reason: reason.trim(),
+        decidedBy: memberName,
+        decidedAt: new Date(),
+        revokeTxHash: hashes[hashes.length - 1],
+      },
     });
-    logger.info(`Wallet ${updated.address} set to ${decision} by ${memberName}`);
+    logger.info(`Wallet ${updated.address} revoked by ${memberName} (txs ${hashes.join(', ')})`);
     return this.serialize(updated);
   }
 
@@ -125,7 +198,6 @@ export class WalletService {
   }
 
   static async isActive(address: string) {
-    if (!this.enforced) return true;
     return (await this.find(address))?.status === 'ACTIVE';
   }
 
@@ -134,7 +206,6 @@ export class WalletService {
    * word the error, so the caller knows which side of the operation is blocked.
    */
   static async assertActive(address: string, role: string) {
-    if (!this.enforced) return;
     const wallet = await this.find(address);
 
     if (!wallet) {
@@ -154,11 +225,13 @@ export class WalletService {
     }
   }
 
-  /** Record that an approved wallet has been registered as a partner on-chain. */
-  static async markRegisteredOnChain(address: string) {
-    await prisma.whitelistedWallet.updateMany({
-      where: { address: norm(address) },
-      data: { onChainRegisteredAt: new Date() },
-    });
+  /**
+   * assertActive plus the real on-chain gate: approvedPartners(address), kycRegistry.isVerified(address)
+   * and not frozen. Use before submitting any mint / transfer / withdrawal.
+   */
+  static async assertEligible(address: string, role: string) {
+    this.assertValidAddress(address);
+    await this.assertActive(address, role);
+    await blockchainService.assertPartnerEligible(address, role);
   }
 }

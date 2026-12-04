@@ -1,0 +1,15 @@
+/* Settlement Layer (DOA/Admin) — additions on top of the shared portal stylesheet. */
+.admin-logo { background: linear-gradient(135deg, #b58cff, #6b4dff); }
+.step.dao-step { background: var(--dao); color: #140a26; }
+.filter-select { width: auto; margin-left: auto; padding: 7px 10px; }
+.onb-card .p-grid { grid-template-columns: 1.3fr 1fr; }
+.onb-card.needs { border-color: rgba(181,140,255,.55); box-shadow: 0 0 0 1px rgba(181,140,255,.2); }
+.check-list { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.check-list .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: var(--panel-2); border-radius: 6px; padding: 7px 10px; }
+.p-actions select { width: auto; }
+.badge.IN_REVIEW, .badge.KYC_PENDING { background: var(--dao-w); color: var(--dao); border-color: rgba(181,140,255,.45); }
+.badge.KYC_VERIFIED { background: rgba(52,199,123,.15); color: var(--ok); border-color: rgba(52,199,123,.4); }
+.badge.UNKNOWN { background: rgba(139,147,167,.15); color: var(--muted); border-color: rgba(139,147,167,.3); }
+.todo-item { cursor: pointer; }
+.todo-item:hover { outline: 1px solid var(--dao); }
+tr.sel td { background: var(--dao-w); }

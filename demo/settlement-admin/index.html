@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Settlement Layer — DOA/Admin</title>
+<!-- Shared visual language with the partner portal; no shared logic. -->
+<link rel="stylesheet" href="/styles.css" />
+<link rel="stylesheet" href="admin.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo admin-logo">V</div>
+      <div>
+        <div class="brand-name">Settlement Layer</div>
+        <div class="brand-sub">DOA / Admin console</div>
+      </div>
+    </div>
+
+    <div id="nav-guest">
+      <div class="nav-group dao-group">Administration</div>
+      <nav><button class="nav-btn dao-nav active" data-tab="signin">🔐 Admin sign in</button></nav>
+    </div>
+
+    <div id="nav-admin" class="hidden">
+      <div class="nav-group dao-group">Administration</div>
+      <nav>
+        <button class="nav-btn dao-nav" data-tab="overview">📊 Overview</button>
+        <button class="nav-btn dao-nav" data-tab="onboarding">📋 Partner Onboarding <span id="onb-badge" class="pill alert hidden">0</span></button>
+        <button class="nav-btn dao-nav" data-tab="wallets">👛 Wallet Whitelist <span id="wallet-badge" class="pill alert hidden">0</span></button>
+        <button class="nav-btn dao-nav" data-tab="dao">🗳️ DAO Approvals <span id="dao-badge" class="pill alert hidden">0</span></button>
+        <button class="nav-btn dao-nav" data-tab="partners">🤝 Partners &amp; Activity</button>
+        <button class="nav-btn dao-nav" data-tab="kyc">🛡️ Partner KYC</button>
+        <button class="nav-btn dao-nav" data-tab="settings">⚙️ Members &amp; Settings</button>
+      </nav>
+    </div>
+
+    <div class="nav-group">Partners</div>
+    <nav>
+      <a class="nav-btn nav-link" href="/" target="_blank" rel="noopener">🏢 Partner portal <span class="ext">↗</span></a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div id="who" class="who-box hidden">
+        <div class="label-sm">Acting DAO member</div>
+        <div id="who-name" class="who-name">—</div>
+        <button class="btn sm" id="btn-signout" type="button">Sign out</button>
+      </div>
+      <div class="powered">Administers the<br /><strong>VittaGems Settlement API</strong></div>
+      <div id="conn" class="conn"><span class="dot"></span><span id="conn-text">checking…</span></div>
+      <div id="dao-mode" class="conn"><span class="dot"></span><span id="dao-mode-text">DAO: checking…</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- ───────── SIGN IN ───────── -->
+    <section id="tab-signin" class="tab active">
+      <header class="page-head">
+        <div class="eyebrow-dao">VittaGems · restricted</div>
+        <h1>Settlement Layer (DOA/Admin)</h1>
+        <p class="muted">Administrative console for partner onboarding, wallet whitelisting, KYC and DAO approvals. Partners never use this console; they work in the partner portal.</p>
+      </header>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Administrator sign in</h3>
+          <form id="form-signin" class="form-col">
+            <label>Settlement API base URL <input name="baseUrl" required /></label>
+            <label>KYC admin API key <div class="inline"><input name="adminKey" type="password" autocomplete="current-password" minlength="32" required /><button class="btn" type="button" data-toggle-secret="adminKey">Show</button></div></label>
+            <div class="actions"><button class="btn primary" type="submit">Sign in</button></div>
+          </form>
+          <p class="muted small">The key is the server's <code>KYC_ADMIN_API_KEY</code>. It is kept only for this browser tab session.</p>
+        </div>
+        <div class="card">
+          <h3>What happens here</h3>
+          <ol class="flow">
+            <li><span class="step dao-step">1</span><div><strong>Review onboarding</strong><div class="muted">Check the partner's application and settlement wallet.</div></div></li>
+            <li><span class="step dao-step">2</span><div><strong>Approve</strong><div class="muted">A DAO member whitelists the wallet, then KYC is attested on-chain with a hash of the reviewed evidence.</div></div></li>
+            <li><span class="step dao-step">3</span><div><strong>Verify operations</strong><div class="muted">DAO members vote on each deposit (mint) and withdrawal (burn).</div></div></li>
+            <li><span class="step dao-step">4</span><div><strong>Monitor</strong><div class="muted">Follow every partner's activity; revoke wallets or KYC when needed.</div></div></li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────── OVERVIEW ───────── -->
+    <section id="tab-overview" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Overview</h1>
+        <p class="muted">Everything waiting on an administrator or DAO member, across all partners.</p>
+      </header>
+      <div id="member-banner" class="banner warn-banner hidden">
+        <div><strong>No DAO member selected.</strong><div class="muted">Wallet whitelisting and DAO votes need a DAO member identity.</div></div>
+        <button class="btn primary" data-goto="settings">Set up DAO members →</button>
+      </div>
+      <div class="stats" id="stats"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Needs attention</h3>
+          <div id="todo" class="activity"></div>
+        </div>
+        <div class="card">
+          <h3>Recent partner activity</h3>
+          <div id="activity" class="activity"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────── PARTNER ONBOARDING ───────── -->
+    <section id="tab-onboarding" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Partner Onboarding</h1>
+        <p class="muted"><strong>Approve</strong> whitelists the partner's wallet (as the acting DAO member) and attests KYC on-chain, using the SHA-256 of the reviewed application as the evidence hash. <strong>Reject</strong> needs a reason, which the partner sees.</p>
+      </header>
+      <div class="filter-row">
+        <button class="filter active" data-onb-filter="OPEN">Open <span id="f-open" class="pill">0</span></button>
+        <button class="filter" data-onb-filter="APPROVED">Approved <span id="f-approved" class="pill">0</span></button>
+        <button class="filter" data-onb-filter="CLOSED">Rejected / revoked <span id="f-closed" class="pill">0</span></button>
+        <button class="filter" data-onb-filter="ALL">All</button>
+      </div>
+      <div id="onb-list" class="dao-list"></div>
+    </section>
+
+    <!-- ───────── WALLET WHITELIST ───────── -->
+    <section id="tab-wallets" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Wallet Whitelist</h1>
+        <p class="muted">Settlement value can only be minted to, transferred to, or withdrawn from a wallet approved here.</p>
+      </header>
+      <div class="card" id="wallets-card"><div id="dao-wallets"></div></div>
+    </section>
+
+    <!-- ───────── DAO APPROVALS ───────── -->
+    <section id="tab-dao" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">VittaGems DAO · verifier console</div>
+        <h1>DAO Approvals</h1>
+        <p class="muted">Check each request against the bank evidence and vote. It passes with the quorum of approvals and fails with the same number of rejections; if the window closes first, nothing is minted and locked funds are released.</p>
+      </header>
+      <div class="card dao-members">
+        <div class="dao-members-row">
+          <div><div class="label-sm">Acting as</div><div id="dao-member-chips" class="chips"></div></div>
+          <div id="dao-config" class="dao-config"></div>
+        </div>
+      </div>
+      <div class="filter-row">
+        <button class="filter active" data-dao-filter="MINE">Needs my vote <span id="f-mine" class="pill">0</span></button>
+        <button class="filter" data-dao-filter="PENDING">All pending <span id="f-pending" class="pill">0</span></button>
+        <button class="filter" data-dao-filter="ALL">History</button>
+        <select id="dao-partner-filter" class="filter-select"><option value="">All partners</option></select>
+      </div>
+      <div id="dao-list" class="dao-list"></div>
+    </section>
+
+    <!-- ───────── PARTNERS ───────── -->
+    <section id="tab-partners" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Partners &amp; Activity</h1>
+        <p class="muted">Every onboarded partner, its wallets and compliance state, and the settlement activity the DAO has seen from it.</p>
+      </header>
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Partner</th><th>Onboarding</th><th>Wallet</th><th>KYC</th><th>Deposits</th><th>Withdrawals</th><th>Pending</th><th></th></tr></thead>
+            <tbody id="tbl-partners"></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="partner-detail"></div>
+    </section>
+
+    <!-- ───────── KYC ───────── -->
+    <section id="tab-kyc" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Partner KYC</h1>
+        <p class="muted">Manually attest, check or revoke any wallet on the on-chain KYC compliance registry. Evidence stays off-chain; submit its 32-byte hash. Unverified partners cannot mint, transfer or withdraw.</p>
+      </header>
+      <div class="card">
+        <form id="form-kyc" class="form-col">
+          <label>Partner wallet <input name="address" placeholder="0x…" pattern="^0x[a-fA-F0-9]{40}$" required /></label>
+          <label>Attestation valid until <input name="validUntil" type="datetime-local" required /></label>
+          <label>Off-chain evidence SHA-256 hash <input name="claimsHash" placeholder="0x + 64 hex characters" pattern="^0x[a-fA-F0-9]{64}$" required /></label>
+          <div class="actions">
+            <button class="btn primary" type="submit">Verify partner</button>
+            <button class="btn" type="button" id="btn-kyc-status">Check status</button>
+            <button class="btn danger" type="button" id="btn-kyc-revoke">Revoke KYC</button>
+          </div>
+        </form>
+        <div id="kyc-status" class="muted small" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ───────── MEMBERS & SETTINGS ───────── -->
+    <section id="tab-settings" class="tab">
+      <header class="page-head">
+        <div class="eyebrow-dao">Settlement Layer · DOA/Admin</div>
+        <h1>Members &amp; Settings</h1>
+        <p class="muted">In production every DAO member is an independent verifier with their own login. For the demo, register members here and switch between them.</p>
+      </header>
+      <div class="grid-2">
+        <div class="card">
+          <h3>DAO members</h3>
+          <div id="settings-members" class="member-list"></div>
+          <form id="form-member" class="form-col">
+            <label>New member name <input name="name" placeholder="Priya (Compliance)" required /></label>
+            <div class="actions">
+              <button class="btn primary" type="submit">Register member</button>
+              <button class="btn" type="button" id="btn-add-members">Add 3 demo members</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <h3>Connection</h3>
+          <form id="form-settings" class="form-col">
+            <label>API base URL <input name="baseUrl" required /></label>
+            <div class="actions">
+              <button class="btn primary" type="submit">Save</button>
+              <button class="btn danger" type="button" id="btn-forget-members">Remove demo members</button>
+            </div>
+          </form>
+          <div id="settings-config" class="dao-config" style="margin-top:14px"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

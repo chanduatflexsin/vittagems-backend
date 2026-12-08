@@ -9,3 +9,9 @@
 coverage
 yarn.lock
 yarn-error.log
+
+# demo apps
+demo/**/node_modules/
+demo/**/dist/
+demo/**/build/
+demo/**/*.tsbuildinfo

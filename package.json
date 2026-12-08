@@ -13,7 +13,8 @@
     "db:generate": "prisma generate",
     "verify:onchain": "ts-node scripts/verify-onchain.ts",
     "e2e:onchain": "node scripts/e2e-onchain.mjs",
-    "demo": "npm --prefix demo/portal run dev"
+    "demo": "npm --prefix demo/portal run dev",
+    "demo:onboarding": "npm --prefix demo/onboarding run dev"
   },
   "keywords": [],
   "author": "",

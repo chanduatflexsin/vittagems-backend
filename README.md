@@ -1,6 +1,6 @@
 # VittaGems Settlement API Service
 
-A highly secure, robust, and scalable backend API service built in Node.js + TypeScript to act as the bridge between third-party payment platforms, the VittaGems API, and the VittaGems smart contracts on a standard EVM network. There is no mock mode: every flow executes real on-chain transactions. See [VittaGems-Service.md](VittaGems-Service.md) for the architecture.
+A secure, robust, and scalable backend API service built in Node.js + TypeScript to act as the bridge between third-party payment platforms, the VittaGems API, and the VittaGems smart contracts on a standard EVM network. There is no mock mode: every flow executes real on-chain transactions. See [VittaGems-Service.md](VittaGems-Service.md) for the architecture.
 
 ## Features
 
